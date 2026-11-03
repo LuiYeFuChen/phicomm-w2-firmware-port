@@ -123,7 +123,8 @@ ARM_PORT = port/linkit/w2_port_linkit.c \
            port/linkit/w2_audio_port.c \
            port/linkit/w2_entry.c \
            port/linkit/w2_syscalls.c \
-           port/linkit/w2_platform.c
+           port/linkit/w2_platform.c \
+           hal/drivers/w2_lcd_nt35350.c
 
 # 启动代码 + 系统初始化（缺了它们链接会因为找不到 Reset_Handler 入口，
 # 把 --gc-sections 打开后整个应用都会被当垃圾回收，产出一个几百字节的假镜像）

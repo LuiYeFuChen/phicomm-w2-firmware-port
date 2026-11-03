@@ -15,6 +15,7 @@
 #include "hal_i2c_master.h"
 #include "hal_pmu.h"
 #include "hal_display_dsi.h"
+#include "w2_lcd.h"
 /* 本 SDK 是 FreeRTOS 版，没有 mtk_os.h（那是旧版 LinkIt ONE/7687 的 OS 抽象）。
  * 系统节拍直接用 FreeRTOS 的 tick API。 */
 #include "FreeRTOS.h"
@@ -125,27 +126,26 @@ bool w2_pmu_is_charging(void)
 }
 
 /* ============ 显示 ============ */
+/* 实际实现见 hal/drivers/w2_lcd_nt35350.c（NT35350 / 320x320 / MIPI DSI）。
+ * 参数来自原厂固件逆向，详见 docs/屏幕参数.md。 */
 void w2_display_init(void)
 {
-    /* SSC（扩频）关掉，先求点亮；屏参/LCM 初始化序列需按 W2 实际屏型号再补 */
-    hal_display_dsi_init(false);
-    hal_display_dsi_power_on();
+    w2_lcd_init();
 }
 
 void w2_display_flush(lv_color_t *buf, uint16_t x, uint16_t y, uint16_t w, uint16_t h)
 {
-    /* 本 SDK 没有 hal_display_dsi_flush()：写屏要走
-     *   hal_display_lcd_config_roi() + hal_display_lcd_config_layer()
-     *   + LCM 驱动的 blockwrite()。
-     * TODO(真机)：接上 W2 的 LCM 驱动后在此提交 ROI/layer。
-     * 现在留空实现，保证 LVGL 的 flush 回调链路能编译且不崩。 */
-    (void)buf; (void)x; (void)y; (void)w; (void)h;
+    /* LVGL 的 draw buffer 是 RGB565，与 NT35350 通道格式一致，直接提交即可 */
+    w2_lcd_flush(buf, x, y, w, h);
 }
 
 void w2_display_set_brightness(uint8_t pct)
 {
-    /* TODO(真机)：W2 背光走 PMU/GPIO PWM，需确认原理图上的背光使能脚 */
-    (void)pct;
+    /* 0-100 → 0-255，走 DCS 0x51 */
+    if (pct > 100) {
+        pct = 100;
+    }
+    w2_lcd_set_backlight((uint8_t)((uint32_t)pct * 255u / 100u));
 }
 
 /* ============ 触摸 ============ */
