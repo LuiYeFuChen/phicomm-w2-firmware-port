@@ -9,6 +9,22 @@
 
 ## 0. 先说素材边界（必须先讲清楚）
 
+> **2026-11-03 更新：这一节已被实证推翻，结论升级为"已证明"。**
+>
+> 当天通过 BROM 握手（`tools/brom_probe.py`）+ `READ32(0xD1)` 回读（`tools/brom_dump.py`）
+> 实际读出了 W2 flash 的 `0x08000000~0x08010000`：64KB / 0.2 秒 / md5 `764442ebbc68b1f498054561af7228f7`。
+>
+> 回读镜像里包含 `Jump to addr`、`mt2523_hdk`、`FOTA update success`、`system reset by WDT`
+> 四条只属于这份 bootloader 的字符串 —— **W2 出厂的就是 MTK 这份，只是重编过**（多了一条 `cpsid i`，
+> 字面量池整体后移 3 条指令，非逐字节相同）。
+>
+> 因此下文对 SDK 二进制的全部分析，**直接适用于 W2**，不再是"推定"。
+> 只有一小段仍然只能靠 SDK 版本说明：W2 那份的构建时间戳（未在 64KB 里检索到同样格式）。
+>
+> 原始回读件不入库（`*.bin` 已在 `.gitignore`），只记录 md5 与关键偏移。
+
+以下保留最初的边界说明，作为过程记录。
+
 **手上没有 W2 出厂 bootloader 的原始镜像。** U 盘模式只暴露 `SYSTEM` 一个分区，
 flash `0x08000000` 那 64KB 读不到（见 `救砖流程.md` §前提）。
 
@@ -258,24 +274,34 @@ BROM 是芯片出厂掩膜 ROM，datasheet 原文 *"its content is unchangeable"
 
 ---
 
-## 8. 还差什么才能说"W2 出厂的就是这份"（【待证】）
+## 8. 已证实：W2 出厂的 bootloader 就是这一份
 
-Phicomm 是否**原样**烧了这份 MTK bootloader，本文无法证明。要定论只有一条路：
+2026-11-03 完成回读，两件事都落地了。
 
-**从 BROM 回读 `0x08000000` ~ `0x08010000` 共 64KB，与上表三个 MD5 比对。**
+**（一）确认是同一个 bootloader**
 
-- 命中三者之一 → Phicomm 原样使用，本文全部结论对 W2 直接成立；
-- 都不命中 → Phicomm 重编过 bootloader，需要把那一份也反汇编一遍。
-
-但即便重编，**§6 的结论也不会变**：结论只依赖"没有 USB 控制器访问 + 没有下载代码"，
-而这是可以逐字节复核的可验证事实，不是推测。
-
-回读方式二选一（都还没做，见 `救砖流程.md`）：
-
-| 工具 | 说明 |
+| 证据 | 内容 |
 | --- | --- |
-| `mtkclient` | `pip` 上没有，需 GitHub clone + libusb；MT2523 走 LEGACY DA |
-| MediaTek IoT Flash Tool | 官方 GUI，可分区回读 |
+| 特征字符串 | `Jump to addr` @ `0xBF17`、`mt2523_hdk` @ `0xFA95`、`FOTA update success` @ `0xD07E`、`system reset by WDT` @ `0xC4EC` 全部命中 |
+| 代码结构 | `Reset_Handler` 与 SDK 版同构：`ldr.w sp` → 拷贝 `.data` 循环（`ldr r3,[r3,r1]` / `str r3,[r0,r1]` / `adds r1,#4`）|
+| 差异 | W2 版在偏移 4 处多一条 `cpsid i`，字面量池整体后移 3 条指令；不是逐字节相同，属重编 |
+
+**（二）确认应用从 `0x08010000` 开始**
+
+在 W2 自己的 flash 里反汇编到这两个函数（`0x08004F94`）：
+
+```asm
+8004f94:  mov.w r0, #0x08000000    @ bl_custom_rom_baseaddr
+8004f98:  bx    lr
+8004f9c:  ldr   r0, [pc, #0]       @ bl_custom_cm4_start_address
+8004f9e:  bx    lr
+8004fa0:  .word 0x08010000         @ ← 跳转目标
+```
+
+同时 bootloader 镜像一直占用到 `0xFFED`，尾部只有 19 字节 `FF` ——
+**恰好填满 64KB 窗口**，下一个字节就是应用区起点。
+
+这解决了整份验证清单里**唯一能造成不可逆后果**的风险：往 `0x08010000` 写不会踩到 bootloader。
 
 ---
 
