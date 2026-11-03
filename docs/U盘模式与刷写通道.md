@@ -212,9 +212,10 @@ usb_boot_init();                     // 建任务 + 查 VBUS + ap_usb_init(USB_M
 | --- | --- | --- |
 | 1 | `GPIO_B2` 对应哪个 `HAL_GPIO_x` | ✅ **已定：`HAL_GPIO_20`**（datasheet Table 6.4-1 Mode 0 列 + SDK 枚举双重印证） |
 | 2 | eMMC 挂 MSDC0 还是 MSDC1 | ✅ **已定：MSDC0**，且宏本就有，无需自定义 |
-| 3 | U 盘导出整卡还是单分区 | ⬜ **仍开放**；但整卡暴露与固件 FATFS 视图一致，功能上等价且更安全，**不阻塞**。给了 5 分钟实测法（读 LBA0 看 `0x1FE == 55 AA`） |
+| 3 | U 盘导出整卡还是单分区 | ✅ **已实测：单卷**。`ufd` 后暴露的是 `MEDIATEK FLASH DISK`，卷标 `SYSTEM`，2.25 GB FAT32，**不是整片 eMMC**（见 `docs/真机测试记录.md` §2.3） |
 | 4 | `update_bak` 里的 `RSOK` | ✅ 结构已定：文件就是 64 B 的 `bl_fota_update_info_t`，`RSOK` 落在 `reserved[3]`（偏移 60），MTK 从不写该字段 → 原厂自用；语义仍属推测 |
-| 5 | 插 USB 上电是否自动进下载模式 | ⬜ 新增开放项（datasheet §2.2 列了两条触发路径但未说明优先级），需真机试 |
+| 5 | 插 USB 上电是否自动进下载模式 | ✅ **已实测：会**。插线即上电，芯片先入 BROM（`PID_0003`，Windows 认作 CDC 串口）等握手 **7~15 秒**，无握手则自动跳正常启动。见 `docs/真机测试记录.md` §7 |
+| 6 | BROM 回读用什么工具 | ⬜ **仍开放**：官方《Firmware Update Guide》只讲 FOTA（蓝牙/Wi-Fi），未覆盖 BROM 回读；候选是 MediaTek IoT Flash Tool 或 mtkclient，两者都未跑通 |
 
 ---
 
