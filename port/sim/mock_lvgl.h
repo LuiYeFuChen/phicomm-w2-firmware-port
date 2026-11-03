@@ -67,6 +67,9 @@ static lv_obj_t *mock_obj(void) { return (lv_obj_t *)&g_mock_obj; }
 
 static inline void lv_init(void) {}
 static inline void lv_timer_handler(void) {}
+/* 真机上 LV_TICK_CUSTOM=0，由主循环调 lv_tick_inc() 推进 LVGL 心跳；
+ * 仿真里没有 LVGL 内核，留空即可。 */
+static inline void lv_tick_inc(uint32_t tick_period) { (void)tick_period; }
 
 static inline void lv_disp_draw_buf_init(lv_disp_draw_buf_t *db,
                                          lv_color_t *buf1,

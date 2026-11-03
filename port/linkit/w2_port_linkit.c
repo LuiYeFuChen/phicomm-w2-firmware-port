@@ -15,6 +15,8 @@
 #include "hal_i2c_master.h"
 #include "hal_pmu.h"
 #include "hal_display_dsi.h"
+#include "hal_gpt.h"
+#include "hal_gpt_internal.h"
 #include "w2_lcd.h"
 /* 本 SDK 是 FreeRTOS 版，没有 mtk_os.h（那是旧版 LinkIt ONE/7687 的 OS 抽象）。
  * 系统节拍直接用 FreeRTOS 的 tick API。 */
@@ -161,16 +163,43 @@ bool w2_touch_read(w2_touch_point_t *pt)
 }
 
 /* ============ 系统 ============ */
+/*
+ * 时间基准：硬件 GPT，不走 FreeRTOS。
+ *
+ * 为什么不能用 xTaskGetTickCount()/vTaskDelay()：本工程从不调用
+ * vTaskStartScheduler()（应用是 main 里的裸 for(;;) 轮询，没有任务），
+ * 此时 FreeRTOS 的 pxCurrentTCB 为 NULL，vTaskDelay() 会直接 HardFault，
+ * 而 xTaskGetTickCount() 恒为 0、导致所有"每秒一次"的逻辑永不触发。
+ * hal_gpt_* 是纯硬件计时，上面的问题都不存在。
+ */
+void w2_hal_time_init(void)
+{
+    uint32_t dummy;
+
+    /* 打开 GPT 时钟源；重复 init 会返回 PORT_USED，忽略即可 */
+    (void)hal_gpt_init(HAL_GPT_MS_PORT);
+    (void)hal_gpt_init(HAL_GPT_US_PORT);
+
+    /* 顺手把两个自由运行计数器踢起来，后续读取就不用再判状态 */
+    (void)hal_gpt_get_free_run_count(HAL_GPT_CLOCK_SOURCE_32K, &dummy);
+    (void)hal_gpt_get_free_run_count(HAL_GPT_CLOCK_SOURCE_1M, &dummy);
+}
+
 uint32_t w2_hal_millis(void)
 {
-    /* portTICK_PERIOD_MS 通常为 1（configTICK_RATE_HZ = 1000），
-     * 非 1 时也能正确换算成毫秒。 */
-    return (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
+    uint32_t cnt = 0;
+
+    /* 32K 时钟源：32 位计数器回绕周期约 36 小时，比 1M 的 71 分钟稳得多 */
+    if (hal_gpt_get_free_run_count(HAL_GPT_CLOCK_SOURCE_32K, &cnt) != HAL_GPT_STATUS_OK) {
+        return 0;
+    }
+    return (uint32_t)(((uint64_t)cnt * 1000u) / 32768u);
 }
 
 void w2_hal_delay_ms(uint32_t ms)
 {
-    vTaskDelay(pdMS_TO_TICKS(ms));
+    /* 硬件忙等，不需要调度器 */
+    hal_gpt_delay_ms(ms);
 }
 
 /* 板级外设初始化：由 main.c 通过弱符号 w2_port_init() 调用（仅真机构建存在本函数）。

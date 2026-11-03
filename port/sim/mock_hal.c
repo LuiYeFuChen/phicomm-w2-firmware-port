@@ -38,6 +38,8 @@ bool w2_pmu_is_charging(void) { return false; }
 void w2_touch_init(void) {}
 bool w2_touch_read(w2_touch_point_t *pt) { (void)pt; return false; }
 
+void w2_hal_time_init(void) { /* 仿真无硬件计时器，空实现 */ }
+
 uint32_t w2_hal_millis(void) { return g_ticks_ms; }
 
 void w2_hal_delay_ms(uint32_t ms)

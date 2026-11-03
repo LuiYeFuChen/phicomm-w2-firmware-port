@@ -36,6 +36,9 @@ static void lvgl_flush_cb(lv_disp_drv_t *drv, const lv_area_t *area, lv_color_t 
  * 的 main() 调用，因此不能是 static。 */
 void w2_app_main(void)
 {
+    /* 0. 时间基准必须最先就绪：后面所有初始化都要靠它做延时 */
+    w2_hal_time_init();
+
     /* 1. HAL 初始化 */
     w2_gpio_init();
     w2_i2c_init();
@@ -67,8 +70,16 @@ void w2_app_main(void)
 
     /* 5. 主循环 */
     uint32_t last_tick = 0;
+    uint32_t lv_last_ms = w2_hal_millis();
     for (;;) {
         uint32_t now = w2_hal_millis();
+
+        /* LVGL 的心跳：lv_conf.h 里 LV_TICK_CUSTOM=0，必须由外部推进，
+         * 否则所有 lv_timer 都不到期，界面永远不刷新。 */
+        if (now != lv_last_ms) {
+            lv_tick_inc(now - lv_last_ms);
+            lv_last_ms = now;
+        }
 #ifdef W2_SIM
         /* 仿真：跑约 8 秒后主动退出，避免 PC 上死循环 */
         if (now >= 8000) { printf("[sim] 仿真运行约 8 秒后退出\n"); break; }

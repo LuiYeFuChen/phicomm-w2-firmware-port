@@ -16,6 +16,7 @@
 
 #include "hal_display_lcd.h"
 #include "hal_display_dsi.h"
+#include "hal_display_lcd_internal.h"   /* LCD_IS_RUNNING：等 DMA 搬完 */
 #include "hal_gpt.h"
 
 #include "w2_lcd.h"
@@ -29,6 +30,9 @@
 #define W2_LCD_BL_DEFAULT   30
 
 static uint8_t s_bl_level = 0xFF;   /* 0xFF = 还没设过 */
+
+/* internal 头里的 LCD_IS_RUNNING 宏依赖这个指针（SDK 的 board 层也是这么 extern 的） */
+extern volatile LCD_REGISTER_T *lcd_register_ptr;
 
 /* ------------------------------------------------------------------ */
 /* 基础：发一条单字命令                                               */
@@ -83,6 +87,25 @@ static void nt35350_init_sequence(void)
     nt35350_send(0x00290500);            /* DCS 0x29 Display On   */
     hal_gpt_delay_ms(20);
     nt35350_send(0x10FF1500);            /* DCS 0xFF <- 0x10      */
+}
+
+/* ------------------------------------------------------------------ */
+/* 等 LCD 引擎把当前这一块搬完                                        */
+/*                                                                    */
+/* 本工程没有启用 TE，也没有跑 RTOS，拿不到传输完成中断，只能轮询 RUN  */
+/* 位。带超时兜底：万一状态位不按预期翻转，宁可丢一帧也不能把主循环    */
+/* 卡死在这里（卡死 = 界面彻底不动，比花屏更难排查）。                */
+/* ------------------------------------------------------------------ */
+static void lcd_wait_idle(void)
+{
+    uint32_t guard = 2000000u;
+
+    if (lcd_register_ptr == NULL) {
+        return;                          /* 还没 init，谈不上等 */
+    }
+    while (LCD_IS_RUNNING && guard--) {
+        /* 自旋等待 */
+    }
 }
 
 /* ------------------------------------------------------------------ */
@@ -141,6 +164,9 @@ void w2_lcd_flush(const void *buf, uint16_t x, uint16_t y, uint16_t w, uint16_t 
 
     x1 = (uint16_t)(x + w - 1);
     y1 = (uint16_t)(y + h - 1);
+
+    /* 上一块还没搬完就改图层/ROI，会把那块的数据打乱 */
+    lcd_wait_idle();
 
     /* 图层：告诉 LCD 引擎像素从哪来、什么格式 */
     layer.layer_enable      = 1;

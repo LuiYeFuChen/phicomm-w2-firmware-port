@@ -60,6 +60,11 @@ void w2_touch_init(void);
 bool w2_touch_read(w2_touch_point_t *pt);
 
 /* ============ 定时/系统 ============ */
+/*
+ * 时间基准初始化。真机用硬件 GPT（不依赖 FreeRTOS 调度器），仿真为空实现。
+ * 必须在任何 w2_hal_millis() / w2_hal_delay_ms() 之前调用一次。
+ */
+void     w2_hal_time_init(void);
 uint32_t w2_hal_millis(void);
 void     w2_hal_delay_ms(uint32_t ms);
 
