@@ -54,6 +54,19 @@ class Link:
         self.s.reset_input_buffer()
         self.s.reset_output_buffer()
 
+    def open_retry(self, tries=8, delay=0.15):
+        """端口刚枚举出来时 Windows 上可能还不可用，OSError(22) 很常见，重试即可。"""
+        for i in range(tries):
+            try:
+                self.open()
+                return True
+            except Exception:
+                self.close()
+                if i == tries - 1:
+                    return False
+                time.sleep(delay)
+        return False
+
     def close(self):
         try:
             if self.s:
@@ -168,27 +181,41 @@ def main():
     start = int(args.start, 0)
     length = int(args.len, 0)
 
-    if args.port:
-        dev = args.port
-        print("使用端口 %s" % dev)
-    else:
+    deadline = time.time() + args.seconds
+    link = None
+    if not args.port:
         base = {p.device for p in list_ports.comports()}
         print("已记录 %d 个现有串口，等待新设备……（请现在插线）" % len(base))
-        p = find_new_port(base, args.seconds)
-        if not p:
-            print("超时：没等到新串口")
-            return 2
-        dev = p.device
-        print("发现 %s (%04X:%04X)" % (dev, p.vid or 0, p.pid or 0))
 
-    link = Link(dev, args.baud)
-    link.open()
-    print("握手……")
-    if not handshake(link):
-        print("握手失败 ❌")
-        link.close()
-        return 1
-    print("握手成功 ✅")
+    while time.time() < deadline:
+        if args.port:
+            dev = args.port
+        else:
+            p = find_new_port(base, max(1, int(deadline - time.time())))
+            if not p:
+                break
+            dev = p.device
+            print("发现 %s (%04X:%04X)" % (dev, p.vid or 0, p.pid or 0))
+
+        lnk = Link(dev, args.baud)
+        if not lnk.open_retry():
+            print("  端口打不开（可能已消失），继续等……")
+            base.add(dev)
+            time.sleep(0.2)
+            continue
+        print("握手……")
+        if handshake(lnk):
+            link = lnk
+            print("握手成功 ✅")
+            break
+        print("  握手失败，继续等……")
+        lnk.close()
+        base.add(dev)
+        time.sleep(0.2)
+
+    if link is None:
+        print("超时：没抓到一个可握手的 BROM 会话")
+        return 2
     time.sleep(0.05)
     link.s.reset_input_buffer()
 
