@@ -1,0 +1,30 @@
+# 构建产物
+build/
+*.o
+*.obj
+*.elf
+*.axf
+*.bin
+*.hex
+*.exe
+*.map
+*.lst
+
+# 第三方依赖：不入库，用 scripts/fetch_deps.sh 拉取
+# （linkit_sdk 为联发科专有代码，不随本仓库分发；lvgl 体积大，按需拉取）
+third_party/linkit_sdk/
+third_party/lvgl/
+
+# 编辑器 / 系统
+.vscode/
+.idea/
+*.swp
+*~
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# 本机临时工具链
+/w2tc/
+/w2tc-arm/
+*.log
