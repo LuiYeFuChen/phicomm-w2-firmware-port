@@ -9,6 +9,7 @@
 #include "hal/drivers/w2_sensor.h"
 #include "hal/drivers/w2_dbg.h"
 #include "hal/drivers/w2_lcd.h"
+#include "hal/drivers/w2_hub.h"
 #include "apps/watchface/w2_watchface.h"
 #include "apps/diag/w2_key_probe.h"
 #include "apps/input/w2_button.h"
@@ -1142,6 +1143,15 @@ void w2_app_main(void)
     w2_bmi160_init();    w2_dbg_mark(W2_ST_BMI160);
     w2_yas533_init();    w2_dbg_mark(W2_ST_YAS533);
     w2_mt2511_init();    w2_dbg_mark(W2_ST_MT2511);
+
+#ifndef W2_SIM
+    /* hub（cmh1000）SPI3 通道初始化：GPIO22 传感器 LDO 已开，引脚 25-28
+     * mode5 + hal_spi_master_init。只做 init，不探测、不下发固件 ——
+     * probe 由 CDC 命令 HUB?、下载由 HUBDL 按需触发（boot 期不做长活，
+     * 也避免 hub 未上电稳就把失败形态写死在开机日志里）。
+     * 放在 I2C 普查之前：SPI 与 I2C 互不干扰，先占住初始化位次。 */
+    w2_hub_init();
+#endif
 
     /* 开机 I2C 普查：先位 bang（对照用，GPIO 模式有假 ACK），再硬件控制器
      * （权威，NACK 会返回错误）。位 bang 扫完会把引脚恢复成 I2C 复用模式，

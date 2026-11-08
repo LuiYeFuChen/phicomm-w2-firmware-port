@@ -25,6 +25,8 @@
  *       "TIME?" -> 回当前 RTC（YYYY-MM-DD HH:MM:SS W<星期>）
  *       "TIME=YYYY-MM-DD HH:MM:SS" -> 设置 RTC
  *       "STAT?" -> 回运行期读数（uptime / flush ms / flushmax / LVGL 剩余堆）
+ *       "HUB?"  -> hub SPI3 通道诊断（spi init / 存活探测 / 邮箱与启动寄存器）
+ *       "HUBDL" -> hub 固件下载（dram+iram 块写回读校验，同步阻塞约 1~2 秒）
  *     普通数据（非命令）原样回显，保持 CDC 调试通道可用。
  *
  * 关于「强制进 BROM」：MT2523 的 BootROM 是 mask ROM，上电瞬间若看到
@@ -43,6 +45,7 @@
 #include "memory_attribute.h"  /* ATTR_RWDATA_IN_NONCACHED_RAM：CDC 发送缓冲必须非缓存 */
 #include <stdio.h>      /* printf / setvbuf：LOG 命令与开机日志经 CDC 发出 */
 #include "hal/w2_hal.h"  /* w2_datetime_t / w2_time_get/set / w2_pmu_get_battery* / w2_pmu_is_charging */
+#include "hal/drivers/w2_hub.h"  /* w2_hub_*：SPI3 通道 / hub 探测 / 固件下载 */
 
 /* USB 栈里的全局结构体（usbacm_drv.c:48，非 static） */
 extern UsbAcm_Struct g_UsbACM;
@@ -86,6 +89,8 @@ static volatile uint8_t s_cmd_stat;
 static volatile uint8_t s_cmd_sens;
 static volatile uint8_t s_cmd_scan;
 static volatile uint8_t s_cmd_log;
+static volatile uint8_t s_cmd_hub;      /* HUB?  —— SPI3 通道 + hub 存活探测 */
+static volatile uint8_t s_cmd_hubdl;    /* HUBDL —— hub 固件下载（同步阻塞） */
 static char            s_time_arg[32];   /* "TIME=" 之后的参数字串 */
 
 /* ---- printf / 命令输出累加缓冲（非缓存，USB DMA 直接读）----
@@ -127,6 +132,27 @@ static void put_u32_hex(char *b, uint32_t *i, uint32_t v)
     static const char hexdig[16] = "0123456789ABCDEF";
     b[(*i)++] = hexdig[(v >> 4) & 0x0Fu];
     b[(*i)++] = hexdig[v & 0x0Fu];
+}
+/* 8 位十六进制，HUB? 打印 hub 寄存器原值用 */
+static void put_u32_hex8(char *b, uint32_t *i, uint32_t v)
+{
+    put_u32_hex(b, i, v >> 24);
+    put_u32_hex(b, i, v >> 16);
+    put_u32_hex(b, i, v >> 8);
+    put_u32_hex(b, i, v);
+}
+/* 带符号 32 位十进制（HUBDL/HUB? 打印 hal 返回码，负数常见） */
+static void put_i32(char *b, uint32_t *i, int32_t v)
+{
+    uint32_t mag;
+
+    if (v < 0) {
+        b[(*i)++] = '-';
+        mag = (uint32_t)(-(int64_t)v);
+    } else {
+        mag = (uint32_t)v;
+    }
+    put_u32(b, i, mag);
 }
 
 /* ------------------------------------------------------------------
@@ -254,6 +280,14 @@ uint8_t w2_cdc_on_rx(const uint8_t *buf, uint32_t len)
     if (a == 's' && b == 'e' && c == 'n' && d == 's') { s_cmd_sens  = 1u; return 1u; }
     /* SCAN?：全总线位 bang 扫描，列出所有真 ACK 的器件地址 */
     if (a == 's' && b == 'c' && c == 'a' && d == 'n') { s_cmd_scan  = 1u; return 1u; }
+    /* HUB?  / HUBDL：hub SPI3 通道诊断 / hub 固件下载。
+     * 两个命令前 3 字母同为 "hub"，用第 4 字符区分（'?' vs 'd'）；
+     * 其余 hub 开头的输入当普通数据回显。 */
+    if (a == 'h' && b == 'u' && c == 'b') {
+        if (d == '?') { s_cmd_hub   = 1u; return 1u; }
+        if (d == 'd') { s_cmd_hubdl = 1u; return 1u; }
+        return 0u;
+    }
     /* LOG 是 3 字母：其后须为 \r / \n / 结尾，否则当普通数据回显 */
     if (a == 'l' && b == 'o' && c == 'g' && (len == 3u || buf[3] == '\r' || buf[3] == '\n')) { s_cmd_log = 1u; return 1u; }
 
@@ -455,6 +489,92 @@ static void send_scan(void)
     }
 }
 
+/* HUB?：SPI3 通道 + hub 存活探测 + hub 关键寄存器原值。
+ * 行缓冲 512 字节（硬约束 ≥256：此前 224 字节缓冲被 SENS? 溢出砸栈）。
+ * probe 在命令里现场跑（4 次 SPI 事务 + 两次喂狗，毫秒级），不占 boot。 */
+static void send_hub(void)
+{
+    char     line[512];
+    uint32_t i = 0;
+    uint32_t perr;
+    uint32_t mbox = 0u;
+    uint32_t boot = 0u;
+    int32_t  rc;
+
+    put_str(line, &i, "HUB spi=");
+    put_i32(line, &i, w2_hub_init_rc());
+
+    perr = w2_hub_probe();
+    if (perr == W2_HUB_PROBE_PASS) {
+        put_str(line, &i, " probe=PASS");
+    } else {
+        put_str(line, &i, " probe=FAIL@0x");
+        put_u32_hex8(line, &i, perr);
+        put_str(line, &i, " exp=0x");
+        put_u32_hex(line, &i, w2_hub_probe_exp());
+        put_str(line, &i, " act=0x");
+        put_u32_hex(line, &i, w2_hub_probe_act());
+    }
+    put_str(line, &i, "\r\n");
+
+    /* 邮箱状态与启动寄存器：probe 失败时读回多半是 0x00/0xFF 噪声，
+     * 原样打印 rc + 原值，失败形态本身就是要记录的证据。 */
+    rc = w2_hub_reg_read(W2_HUB_REG_MAILBOX, &mbox);
+    put_str(line, &i, "MBOX 0x180010C0 rc=");
+    put_i32(line, &i, rc);
+    put_str(line, &i, " val=0x");
+    put_u32_hex8(line, &i, mbox);
+    put_str(line, &i, "\r\n");
+
+    rc = w2_hub_reg_read(W2_HUB_REG_BOOT, &boot);
+    put_str(line, &i, "BOOT 0x18001000 rc=");
+    put_i32(line, &i, rc);
+    put_str(line, &i, " val=0x");
+    put_u32_hex8(line, &i, boot);
+    put_str(line, &i, "\r\n");
+
+    line[i] = '\0';
+    w2_cdc_send(line);
+}
+
+/* HUBDL：hub 固件下载（同步阻塞，约 1~2 秒；下载期间主循环停转，
+ * w2_hub_download() 内部逐块喂狗防 WDT 复位；不能中途调 CDC flush，
+ * 响应在下载完成后一次性发出，总量压在 200 字节内）。 */
+static void do_hubdl(void)
+{
+    char     line[256];
+    uint32_t i = 0;
+    int32_t  rc;
+    const w2_hub_dl_stat_t *st;
+
+    rc = w2_hub_download();
+    st = w2_hub_dl_stat();
+
+    put_str(line, &i, "HUBDL rc=");
+    put_i32(line, &i, rc);
+    put_str(line, &i, " att=");
+    put_u32(line, &i, st->attempts);
+    if (rc == 0) {
+        put_str(line, &i, " dram=");
+        put_u32(line, &i, st->dram_blocks);
+        put_str(line, &i, " iram=");
+        put_u32(line, &i, st->iram_blocks);
+        put_str(line, &i, " PASS");
+    } else {
+        put_str(line, &i, " ph=");
+        put_u32(line, &i, st->phase);
+        put_str(line, &i, " blk=");
+        put_u32(line, &i, st->blk_fail_idx);
+        put_str(line, &i, " exp=0x");
+        put_u32_hex(line, &i, st->blk_exp);
+        put_str(line, &i, " act=0x");
+        put_u32_hex(line, &i, st->blk_act);
+    }
+    put_str(line, &i, "\r\n");
+    line[i] = '\0';
+    w2_cdc_send(line);
+}
+
 void w2_usb_cmd_poll(void)
 {
     /* ---- 消费 CDC 数据命令标志 ---- */
@@ -467,6 +587,8 @@ void w2_usb_cmd_poll(void)
     if (s_cmd_stat)     { s_cmd_stat = 0u;     send_stat(); }
     if (s_cmd_sens)     { s_cmd_sens = 0u;     send_sens(); }
     if (s_cmd_scan)     { s_cmd_scan = 0u;     send_scan(); }
+    if (s_cmd_hub)      { s_cmd_hub = 0u;      send_hub(); }
+    if (s_cmd_hubdl)    { s_cmd_hubdl = 0u;    do_hubdl(); }
     if (s_cmd_log)      { s_cmd_log = 0u;
                          /* 触发一次 printf，验证 _write -> CDC 路径 */
                          printf("[w2] LOG cmd ok, uptime=%lu ms\r\n",
