@@ -19,6 +19,8 @@ typedef struct {
 
 bool w2_bmi160_init(void);
 bool w2_bmi160_read(w2_imu_data_t *out);
+/* 每秒调一次：读硬件计步寄存器并累计（处理 16 位回绕） */
+void w2_bmi160_poll(void);
 /* 实际应答的 I2C 地址（0x68/0x69，0=没找到）、所在总线、读到的芯片 ID */
 uint8_t w2_bmi160_addr(void);
 uint8_t w2_bmi160_chipid(void);

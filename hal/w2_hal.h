@@ -82,6 +82,10 @@ uint32_t w2_i2c_scan_bus(uint8_t bus, uint32_t *bitmap, uint8_t bm_words);
 /* 同上，但用 GPIO 模拟 I2C 时序、真读 ACK 位。
  * HAL 不检查 ACK（NACK 也返回成功），所以只有这个才能判"器件在不在"。 */
 uint32_t w2_i2c_bb_scan(uint8_t bus, uint32_t *bitmap, uint8_t bm_words);
+/* 扫一条总线并把命中地址 printf 出来（开机 I2C 普查，日志经 CDC 出） */
+uint32_t w2_i2c_bb_scan_print(uint8_t bus);
+/* 开机普查结果的字符串（" n=X a=69 2E ..." 形式），SENS? 直接引用 */
+const char *w2_i2c_scan_str(uint8_t bus);
 /* 软件时序问一个器件是否真的 ACK（HAL 的读成功不代表存在） */
 bool     w2_i2c_ping(uint8_t addr7);
 bool     w2_i2c_ping_on(uint8_t bus, uint8_t addr7);
@@ -97,6 +101,9 @@ bool     w2_i2c_write_reg(uint8_t addr, uint8_t reg, uint8_t val);
 bool     w2_i2c_read_reg_on(uint8_t bus, uint8_t addr, uint8_t reg, uint8_t *val);
 /* 在指定总线上连续读多个寄存器 */
 bool     w2_i2c_read_on(uint8_t bus, uint8_t addr, uint8_t reg, uint8_t *buf, uint16_t len);
+/* 在指定总线上写：与 read_on 对称，不依赖自动选路 */
+bool     w2_i2c_write_on(uint8_t bus, uint8_t addr, uint8_t reg, const uint8_t *buf, uint16_t len);
+bool     w2_i2c_write_reg_on(uint8_t bus, uint8_t addr, uint8_t reg, uint8_t val);
 
 /* ============ 显示 ============ */
 void w2_display_init(void);

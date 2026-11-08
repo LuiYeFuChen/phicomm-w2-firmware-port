@@ -1140,6 +1140,14 @@ void w2_app_main(void)
     w2_yas533_init();    w2_dbg_mark(W2_ST_YAS533);
     w2_mt2511_init();    w2_dbg_mark(W2_ST_MT2511);
 
+    /* 开机 I2C 普查：逐总线位 bang 扫描并 printf（日志经 CDC 出）。
+     * 之前 CDC 命令版扫描一发就失联，改在 boot 里跑最可靠；逐总线分开
+     * 打印，哪条总线出问题日志能直接定位。 */
+    w2_i2c_bb_scan_print(0u);
+    w2_dbg_feed();
+    w2_i2c_bb_scan_print(2u);
+    w2_dbg_feed();
+
     /* 3. LVGL 初始化 */
     W2_PROBE(0xF800u);                    /* 红：三个传感器都返回了 */
     lv_init();           w2_dbg_mark(W2_ST_LVGL_INIT);
@@ -1404,6 +1412,11 @@ void w2_app_main(void)
                 }
                 /* 读失败时保留上一秒的值：RTC 偶发抖动不该让表盘冻住或跳 0 */
             }
+
+            /* 步数：BMI160 硬件计步器（1Hz 读寄存器，回绕在驱动里处理；
+             * 芯片未应答时恒 0，运动表盘显示 0 也属正常态）。 */
+            w2_bmi160_poll();
+            st.steps = w2_bmi160_get_steps();
 #endif
 
             /* 电量：每 10 秒采一次（原来每秒一次）。

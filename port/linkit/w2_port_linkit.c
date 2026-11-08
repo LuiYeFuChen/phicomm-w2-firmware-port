@@ -23,6 +23,8 @@
 #include "hal_charger.h"      /* hal_charger_meter_*：真电量（AUXADC 电压） */
 #include "hal_keypad.h"       /* hal_keypad_powerkey_init：电源键（PMU PWRKEY） */
 #include "hal_sleep_manager.h"/* hal_sleep_manager_init / enter_power_off_mode */
+#include "hal_wdt.h"          /* hal_wdt_feed(HAL_WDT_FEED_MAGIC)：位 bang 扫描须周期喂狗 */
+#include <stdio.h>            /* printf：开机 I2C 普查结果走 CDC 出来 */
 #include "w2_lcd.h"
 #include "w2_dbg.h"                   /* w2_dbg_feed：关机前后喂狗 */
 #include "w2_pinmap.h"                /* 官方引脚表（tools/gen_pinmap.py 生成） */
@@ -417,7 +419,10 @@ static bool i2c_bus_lines_free(uint8_t bus)
  */
 static void bb_delay(void)
 {
-    hal_gpt_delay_us(5);       /* 约 100kHz，慢一点无所谓 */
+    /* 5us（100kHz）太快：弱上拉 + 总线电容下线还没爬到高电平就采样，
+     * 会把没器件的总线误判出一串假 ACK（实测 0x08..0x1A 连续 19 个）。
+     * 放慢到约 20kHz 换取可靠电平建立。 */
+    hal_gpt_delay_us(25);
 }
 
 static void bb_low(uint8_t pin)
@@ -512,16 +517,44 @@ static void bb_begin(uint8_t bus)
     /* 关键：不打开输入缓冲，读 SDA 永远是 0，会把所有地址都判成 "ACK" */
     gpio_pad_input_enable(p->scl, true);
     gpio_pad_input_enable(p->sda, true);
-    /* 内部上下拉一律关掉。I2C 总线靠板上的外部上拉回高；
-     * 这里如果把内部上拉打开反而危险——MT2523 的 PUPD=1/R0=1/R1=1 其实是
-     * **下拉**（见 hal_gpio_clear_high_impedance() 的实现），
-     * 等于把总线按在地上，读回来永远是低电平、所有地址都"ACK"。 */
+    /* 内部上下拉一律关掉（与官方表一致：36/37、19/20 的 pull 位都是 000）。
+     * 【实验结论 2026-11-09】(1,1,1) 与 (0,0,0) 两种配置下位 bang 普查结果
+     * 完全相同（两条总线都只命中 0x08..0x1A 一段假 ACK，之后全 NACK）——
+     * 说明 GPIO 模式下的内部上拉帮不上忙，慢爬升来自板级上拉缺失/极弱，
+     * 或者传感器电源根本没开。传感器探测下一步要走硬件 I2C 控制器路线
+     * （官方就是 mode 4 控制器 + 控制器读），或者查 W2 原理图找传感器
+     * LDO 使能脚。 */
     hal_gpio_set_pupd_register((hal_gpio_pin_t)p->scl, 0u, 0u, 0u);
     hal_gpio_set_pupd_register((hal_gpio_pin_t)p->sda, 0u, 0u, 0u);
     bb_release(p->scl);
     bb_release(p->sda);
-    bb_delay();
-    bb_delay();
+
+    /* 总线恢复：先前任何一次半截事务可能把 SDA 卡在低电平（器件还在等
+     * 时钟）。给 SCL 打 9 个脉冲 + STOP，让从机释放 SDA；之后等外部上拉
+     * 把两条线真正拉高（内部上拉不可用，见上）。
+     * 实测：bb_begin 只等 10us 就开扫，总线没建立起电平，
+     * 头一串地址全是假 ACK——这就是普查结果 0x08..0x1A 的来源。 */
+    {
+        uint8_t i;
+        for (i = 0; i < 9u; i++) {
+            bb_low(p->scl);
+            bb_delay();
+            bb_release(p->scl);
+            bb_delay();
+            if (bb_read(p->sda)) {
+                break;      /* SDA 释放了，不再需要恢复 */
+            }
+        }
+        /* STOP：SDA 低时 SCL 拉高，再释放 SDA */
+        bb_low(p->sda);
+        bb_delay();
+        bb_release(p->scl);
+        bb_delay();
+        bb_release(p->sda);
+    }
+    /* 电平建立：等足 1ms，避免采样到还没爬完的上升沿 */
+    hal_gpt_delay_us(1000);
+    hal_gpt_delay_us(1000);
 }
 
 static void bb_end(uint8_t bus)
@@ -578,6 +611,11 @@ uint32_t w2_i2c_bb_scan(uint8_t bus, uint32_t *bitmap, uint8_t bm_words)
 
     bb_begin(bus);
     for (addr = 0x08u; addr <= 0x77u; addr++) {
+        /* 每 8 个地址喂一次狗：112 个地址的位 bang 时序可能超过 15s
+         * WDT 窗口（实测触发过复位），不喂会把整块板子拉去重启。 */
+        if ((addr & 0x07u) == 0u) {
+            hal_wdt_feed(HAL_WDT_FEED_MAGIC);
+        }
         if (bb_probe_addr(p->scl, p->sda, (uint8_t)addr)) {
             uint32_t idx = addr - 0x08u;
             if (bitmap != NULL && (idx >> 5) < bm_words) {
@@ -588,6 +626,41 @@ uint32_t w2_i2c_bb_scan(uint8_t bus, uint32_t *bitmap, uint8_t bm_words)
     }
     bb_end(bus);
     return cnt;
+}
+
+/* 扫一条总线并把命中地址 printf 出来（开机 I2C 普查用）。
+ * 结果同时存进 s_scan_str[bus]，SENS? 随时可查（开机日志只在瞬态出现，
+ * PC 端没接住就没了，查询口才是稳定的观测途径）。 */
+static char s_scan_str[W2_I2C_BUS_MAX][64];
+
+const char *w2_i2c_scan_str(uint8_t bus)
+{
+    if (bus >= W2_I2C_BUS_MAX) return "";
+    return s_scan_str[bus];
+}
+
+uint32_t w2_i2c_bb_scan_print(uint8_t bus)
+{
+    uint32_t bm[4];
+    uint32_t n = w2_i2c_bb_scan(bus, bm, 4u);
+    uint32_t w, bit;
+    uint32_t used = 0;
+
+    printf("[i2c] bus%u n=%u a:", (unsigned)bus, (unsigned)n);
+    s_scan_str[bus][0] = '\0';
+    for (w = 0; w < 4u && used < sizeof(s_scan_str[0]) - 8u; w++) {
+        for (bit = 0; bit < 32u && used < sizeof(s_scan_str[0]) - 8u; bit++) {
+            if (bm[w] & (1u << bit)) {
+                unsigned a = 0x08u + (w << 5) + bit;
+                printf(" %02X", a);
+                used += (uint32_t)snprintf(&s_scan_str[bus][used],
+                                           sizeof(s_scan_str[0]) - used,
+                                           " %02X", a);
+            }
+        }
+    }
+    printf("\r\n");
+    return n;
 }
 
 uint32_t w2_i2c_scan_bus(uint8_t bus, uint32_t *bitmap, uint8_t bm_words)
@@ -870,6 +943,26 @@ bool w2_i2c_read_on(uint8_t bus, uint8_t addr, uint8_t reg, uint8_t *buf, uint16
         return false;
     }
     return hal_i2c_master_receive_polling((hal_i2c_port_t)bus, addr, buf, len) == HAL_I2C_STATUS_OK;
+}
+
+/* 带总线号的写：与 read_on 对称。驱动按"器件在哪条总线就用哪条"读写，
+ * 不依赖 g_i2c_bus 自动选路（两条总线都挂器件时选路可能不指向本器件）。 */
+bool w2_i2c_write_on(uint8_t bus, uint8_t addr, uint8_t reg, const uint8_t *buf, uint16_t len)
+{
+    uint8_t tmp[33];
+    if (bus >= W2_I2C_BUS_MAX || !(g_i2c_bus_ok & (1u << bus))) {
+        return false;
+    }
+    if (len > (uint16_t)(sizeof(tmp) - 1)) return false;
+    tmp[0] = reg;
+    memcpy(&tmp[1], buf, len);
+    return hal_i2c_master_send_polling((hal_i2c_port_t)bus, addr, tmp, (uint32_t)len + 1)
+           == HAL_I2C_STATUS_OK;
+}
+
+bool w2_i2c_write_reg_on(uint8_t bus, uint8_t addr, uint8_t reg, uint8_t val)
+{
+    return w2_i2c_write_on(bus, addr, reg, &val, 1);
 }
 
 bool w2_i2c_read(uint8_t addr, uint8_t reg, uint8_t *buf, uint16_t len)

@@ -53,6 +53,14 @@ extern uint32_t w2_stat_flush_ms_max(void);
 extern uint32_t w2_stat_lv_free(void);
 extern uint32_t w2_stat_sleeping(void);   /* 熄屏态（W2_SLEEP_ENABLE 未开恒 0） */
 
+/* 传感器状态（w2_bmi160.c 提供，SENS? 命令用） */
+extern uint8_t  w2_bmi160_addr(void);
+extern uint8_t  w2_bmi160_chipid(void);
+extern uint8_t  w2_bmi160_bus(void);
+extern uint32_t w2_bmi160_get_steps(void);
+/* 开机 I2C 普查结果（w2_port_linkit.c 提供） */
+extern const char *w2_i2c_scan_str(uint8_t bus);
+
 #define W2_CMD_DTR_BIT       0x01u
 #define W2_CMD_DTR_HOLD_MS   600u    /* DTR 高电平最短持续时间 */
 
@@ -75,6 +83,8 @@ static volatile uint8_t s_cmd_batt;
 static volatile uint8_t s_cmd_time_q;
 static volatile uint8_t s_cmd_time_set;
 static volatile uint8_t s_cmd_stat;
+static volatile uint8_t s_cmd_sens;
+static volatile uint8_t s_cmd_scan;
 static volatile uint8_t s_cmd_log;
 static char            s_time_arg[32];   /* "TIME=" 之后的参数字串 */
 
@@ -108,6 +118,13 @@ static void put_u2(char *b, uint32_t *i, uint32_t v)
 static void put_str(char *b, uint32_t *i, const char *s)
 {
     while (*s) { b[(*i)++] = *s++; }
+}
+/* 两位十六进制（0x00~0xFF），SENS? 打印地址/芯片 ID 用 */
+static void put_u32_hex(char *b, uint32_t *i, uint32_t v)
+{
+    static const char hexdig[16] = "0123456789ABCDEF";
+    b[(*i)++] = hexdig[(v >> 4) & 0x0Fu];
+    b[(*i)++] = hexdig[v & 0x0Fu];
 }
 
 /* ------------------------------------------------------------------
@@ -231,6 +248,10 @@ uint8_t w2_cdc_on_rx(const uint8_t *buf, uint32_t len)
     if (a == 'r' && b == 'e' && c == 'p' && d == 'o') { s_cmd_report = 1u; return 1u; }
     if (a == 'b' && b == 'a' && c == 't' && d == 't') { s_cmd_batt  = 1u; return 1u; }
     if (a == 's' && b == 't' && c == 'a' && d == 't') { s_cmd_stat  = 1u; return 1u; }
+    /* SENS?：传感器状态（BMI160 是否应答 + 步数） */
+    if (a == 's' && b == 'e' && c == 'n' && d == 's') { s_cmd_sens  = 1u; return 1u; }
+    /* SCAN?：全总线位 bang 扫描，列出所有真 ACK 的器件地址 */
+    if (a == 's' && b == 'c' && c == 'a' && d == 'n') { s_cmd_scan  = 1u; return 1u; }
     /* LOG 是 3 字母：其后须为 \r / \n / 结尾，否则当普通数据回显 */
     if (a == 'l' && b == 'o' && c == 'g' && (len == 3u || buf[3] == '\r' || buf[3] == '\n')) { s_cmd_log = 1u; return 1u; }
 
@@ -333,6 +354,73 @@ static void send_stat(void)
     w2_cdc_send(line);
 }
 
+static void send_sens(void)
+{
+    /* 行缓冲放大：除 IMU 状态外还要带两条总线的开机普查结果 */
+    char line[224]; uint32_t i = 0;
+    uint8_t addr = w2_bmi160_addr();
+
+    if (addr == 0u) {
+        put_str(line, &i, "IMU none steps=");
+        put_u32(line, &i, w2_bmi160_get_steps());
+    } else {
+        put_str(line, &i, "IMU bus=");
+        put_u32(line, &i, w2_bmi160_bus());
+        put_str(line, &i, " addr=0x");
+        if (addr < 0x10u) { put_str(line, &i, "0"); }
+        put_u32_hex(line, &i, addr);
+        put_str(line, &i, " id=0x");
+        {
+            uint8_t id = w2_bmi160_chipid();
+            if (id < 0x10u) { put_str(line, &i, "0"); }
+            put_u32_hex(line, &i, id);
+        }
+        put_str(line, &i, " steps=");
+        put_u32(line, &i, w2_bmi160_get_steps());
+    }
+    put_str(line, &i, "\r\nSCAN0[");
+    put_str(line, &i, w2_i2c_scan_str(0u));
+    put_str(line, &i, " ]\r\nSCAN2[");
+    put_str(line, &i, w2_i2c_scan_str(2u));
+    put_str(line, &i, " ]\r\n");
+    line[i] = '\0';
+    w2_cdc_send(line);
+}
+
+/* SCAN?：逐条总线跑软件位 bang 扫描（真读 ACK 位，HAL 读不算数）。
+ * 位图语义见 w2_i2c_bb_scan()：bitmap[(addr-0x08)>>5] 的 (addr-0x08)&31 位。
+ * 总线数与 w2_port_linkit.c 的 W2_I2C_BUS_MAX(3) 保持一致。 */
+static void send_scan(void)
+{
+    char line[128]; uint32_t i;
+    uint32_t bm[4];
+    uint8_t  bus;
+
+    for (bus = 0; bus < 3u; bus++) {
+        uint32_t n = w2_i2c_bb_scan(bus, bm, 4u);
+        i = 0;
+        put_str(line, &i, "BUS");
+        put_u32(line, &i, bus);
+        put_str(line, &i, " n=");
+        put_u32(line, &i, n);
+        if (n > 0u) {
+            put_str(line, &i, " a=");
+            for (uint32_t w = 0; w < 4u; w++) {
+                for (uint32_t bit = 0; bit < 32u; bit++) {
+                    if (bm[w] & (1u << bit)) {
+                        uint32_t addr = 0x08u + (w << 5) + bit;
+                        put_u32_hex(line, &i, addr);
+                        put_str(line, &i, " ");
+                    }
+                }
+            }
+        }
+        put_str(line, &i, "\r\n");
+        line[i] = '\0';
+        w2_cdc_send(line);
+    }
+}
+
 void w2_usb_cmd_poll(void)
 {
     /* ---- 消费 CDC 数据命令标志 ---- */
@@ -343,6 +431,8 @@ void w2_usb_cmd_poll(void)
     if (s_cmd_time_q)   { s_cmd_time_q = 0u;   send_time(); }
     if (s_cmd_time_set) { s_cmd_time_set = 0u; do_time_set(); }
     if (s_cmd_stat)     { s_cmd_stat = 0u;     send_stat(); }
+    if (s_cmd_sens)     { s_cmd_sens = 0u;     send_sens(); }
+    if (s_cmd_scan)     { s_cmd_scan = 0u;     send_scan(); }
     if (s_cmd_log)      { s_cmd_log = 0u;
                          /* 触发一次 printf，验证 _write -> CDC 路径 */
                          printf("[w2] LOG cmd ok, uptime=%lu ms\r\n",
