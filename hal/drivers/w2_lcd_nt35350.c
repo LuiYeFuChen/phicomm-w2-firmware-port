@@ -18,6 +18,14 @@
 #include "hal_display_dsi.h"
 #include "hal_display_lcd_internal.h"   /* LCD_IS_RUNNING：等 DMA 搬完 */
 #include "hal_display_dsi_internal.h"   /* lcd_dsi_register_ptr / ULPM 字段 */
+
+/* 2026-11-08：flush 分段计时（诊断 690ms/帧 到底花在哪）。
+ * 用 w2_hal_millis()（32K GPT，可靠时基），不依赖可能不走字的 1M 端口。
+ * 单位是毫秒，分辨率 1ms；目标是区分"几十毫秒"和"几百毫秒"，够用。 */
+extern uint32_t w2_hal_millis(void);
+volatile uint32_t g_flush_t_pixels;   /* 像素预处理 */
+volatile uint32_t g_flush_t_dsi;      /* 图层/ROI/CASET/发 0x2C */
+volatile uint32_t g_flush_t_wait;     /* 结尾 FRAME_DONE 等待 */
 #include "hal_display_color.h"          /* hal_display_color_init：色彩引擎 */
 #include "hal_gpt.h"
 #include "hal_flash.h"                  /* 诊断快照落 flash，复位后 BROM 读回 */
@@ -424,6 +432,11 @@ static bool nt35350_send_mem_write(void)
     uint32_t d[1];
     uint32_t guard = W2_TE_WAIT_MAX;
     bool     te_ok = false;
+    /* TE 等待的"永久降级"状态：见文件里 ③ 处的说明。
+     * W2_TE_WAIT_MAX = 400000 次外设读，面板不出 TE 时每帧白烧几百毫秒，
+     * 与 lcd_wait_idle 的 20 万次合起来正是实测的 993ms/帧。 */
+    static uint8_t s_te_fail_run;
+    static bool    s_te_wait_useless;
 
     /* ---- 首次送显前，补发原厂 BlockWrite 的三条前置命令 ----
      *
@@ -465,11 +478,29 @@ static bool nt35350_send_mem_write(void)
     lcd_dsi_register_ptr->LCD_DSI_START_REGISTER.field.START = 0;
     lcd_dsi_register_ptr->LCD_DSI_START_REGISTER.field.START = 1;
 
-    /* ③ 等面板回 TE（官方在这里死等，我们加上限） */
-    while (guard--) {
-        if (lcd_dsi_register_ptr->LCD_DSI_INTSTA_REGISTER.field.TE_RDY_INT_FLAG) {
-            te_ok = true;
-            break;
+    /* ③ 等面板回 TE（官方在这里死等，我们加上限）
+     *
+     * 【2026-11-08】真机实测这块面板不出 TE，于是 400000 次循环每帧都跑满，
+     * 是 993ms/帧 的另一半。现在：连续 3 次没等到就判定"TE 不可用"，
+     * 后续帧整个跳过这段等待（④ 的 RACK 应答和 ⑤ 发 0x2C 照常执行，
+     * 所以送显本身不受影响，只是不再靠 TE 做同步）。
+     * 帧完整性由 flush 结尾的 lcd_wait_frame_done() 保证。 */
+    if (!s_te_wait_useless) {
+        while (guard--) {
+            if (lcd_dsi_register_ptr->LCD_DSI_INTSTA_REGISTER.field.TE_RDY_INT_FLAG) {
+                te_ok = true;
+                break;
+            }
+        }
+        if (te_ok) {
+            s_te_fail_run = 0u;
+        } else {
+            if (s_te_fail_run < 0xFFu) {
+                s_te_fail_run++;
+            }
+            if (s_te_fail_run >= 3u) {
+                s_te_wait_useless = true;
+            }
         }
     }
 
@@ -574,14 +605,39 @@ static void lcd_wait_idle(void)
 {
     /* 上限从 200 万降到 20 万：实测每块都等到超时（引擎的 RUN 位经常不清），
      * 200 万次空转 ≈ 每帧几十毫秒 × 32 块，整屏要好几秒才刷完，
-     * 肉眼就是"一行一行慢慢刷"。留 20 万次足够覆盖正常传输，异常时快速放弃。 */
+     * 肉眼就是"一行一行慢慢刷"。留 20 万次足够覆盖正常传输，异常时快速放弃。
+     *
+     * 【2026-11-08 真机实测：这 20 万次本身就是 993ms/帧 的大头之一】
+     * 既然 RUN 位从来不清，那这个等待从头到尾一次都没成功过 ——
+     * 每帧白烧几十万次外设读，换来的"保护"等于零。
+     * 现在改成"连续 N 次都没等到就永久跳过"：开机头几次仍然按原样等
+     * （万一初始化早期 RUN 能清），一旦确认等不到，后续帧直接返回。
+     * 真实的一帧完整性由 lcd_wait_frame_done() 单独保证，不靠这里。 */
+    static uint8_t s_idle_fail_run;
+    static bool    s_idle_useless;
+
     uint32_t guard = 200000u;
 
     if (lcd_register_ptr == NULL) {
         return;                          /* 还没 init，谈不上等 */
     }
+    if (s_idle_useless) {
+        return;                          /* 已经确认等不到，别再烧了 */
+    }
+
     while (LCD_IS_RUNNING && guard--) {
         /* 自旋等待 */
+    }
+
+    if (guard == 0u) {                   /* 跑满上限 = 没等到 */
+        if (s_idle_fail_run < 0xFFu) {
+            s_idle_fail_run++;
+        }
+        if (s_idle_fail_run >= 3u) {
+            s_idle_useless = true;
+        }
+    } else {
+        s_idle_fail_run = 0u;            /* 等到过，重新计数 */
     }
 }
 
@@ -1172,27 +1228,36 @@ static void lcd_pixels_fix(uint16_t *p, uint16_t x0, uint16_t y0, uint16_t w, ui
 {
     uint32_t i, j;
     uint16_t v, r5, g6, b5, r6;
-    int32_t dx, dy;
+    int32_t  dx, dy2, dx0;
+    int      y_cut;
 
+    /* 2026-11-08：把"每行不变"的量提出内循环。
+     * 原来每个像素都算 dy*dy、j*w、y>BOTTOM 判断，102400 次全在做重复功；
+     * 现在每行算一次，内循环用行指针 + 递增 dx。语义完全不变，只是少算。 */
     for (j = 0; j < h; j++) {
-        dy = (int32_t)y0 + (int32_t)j - W2_VISIBLE_CY;
+        uint16_t *row = p + (uint32_t)j * w;
+        int32_t dy = (int32_t)y0 + (int32_t)j - W2_VISIBLE_CY;
+
+        dy2   = dy * dy;
+        dx0   = (int32_t)x0 - W2_VISIBLE_CX;
+        y_cut = ((int32_t)y0 + (int32_t)j > W2_VISIBLE_BOTTOM);
+
         for (i = 0; i < w; i++) {
-            dx = (int32_t)x0 + (int32_t)i - W2_VISIBLE_CX;
+            dx = dx0 + (int32_t)i;
 
             /* 圆形裁剪 + 底部截断：可见区之外一律涂黑，
              * 避免把内容画到钢圈/壳体底下（这就是"底部显示不全"的根源）。 */
-            if (((dx * dx + dy * dy) > (W2_VISIBLE_R * W2_VISIBLE_R)) ||
-                ((int32_t)y0 + (int32_t)j > W2_VISIBLE_BOTTOM)) {
-                p[(uint32_t)j * w + i] = 0x0000u;
+            if (y_cut || ((dx * dx + dy2) > (W2_VISIBLE_R * W2_VISIBLE_R))) {
+                row[i] = 0x0000u;
                 continue;
             }
 #if W2_LCD_SWAP_RG
-            v  = p[(uint32_t)j * w + i];
+            v  = row[i];
             r5 = (uint16_t)((v >> 11) & 0x1Fu);
             g6 = (uint16_t)((v >> 5) & 0x3Fu);
             b5 = (uint16_t)(v & 0x1Fu);
             r6 = (uint16_t)((r5 << 1) | (r5 >> 4));
-            p[(uint32_t)j * w + i] =
+            row[i] =
                 (uint16_t)(((g6 >> 1) << 11) | (r6 << 5) | b5);
 #endif
         }
@@ -1205,6 +1270,7 @@ void w2_lcd_flush(const void *buf, uint16_t x, uint16_t y, uint16_t w, uint16_t 
     hal_display_lcd_roi_output_t  roi;
     uint32_t d[3];
     uint16_t x1, y1;
+    uint32_t t0, t1, t2;
 
     if (buf == NULL || w == 0 || h == 0) {
         return;
@@ -1218,7 +1284,9 @@ void w2_lcd_flush(const void *buf, uint16_t x, uint16_t y, uint16_t w, uint16_t 
 
     /* R/G 通道修正：就地改这块缓冲。调用方（LVGL full_refresh / geom 自绘）
      * 每次都会把要显示的区域重新写一遍，所以就地改写不会累积。 */
+    t0 = w2_hal_millis();
     lcd_pixels_fix((uint16_t *)(uintptr_t)buf, x, y, w, h);
+    t1 = w2_hal_millis();
 
 #ifdef W2_LCD_POWER_CYCLE
     w2_lcd_power_on();                   /* 官方 update_screen 模型：先上电 */
@@ -1325,7 +1393,13 @@ void w2_lcd_flush(const void *buf, uint16_t x, uint16_t y, uint16_t w, uint16_t 
 
     /* 单缓冲必须等这一帧真的搬完再返回，否则 LVGL 立刻覆盖缓冲 → 撕裂。
      * 上限 50ms（约 3 个 60Hz 帧周期），超时也返回，绝不无超时死等。 */
+    t2 = w2_hal_millis();
     lcd_wait_frame_done(W2_FRAME_DONE_WAIT_MS);
+    /* 分段耗时：写进自检报告 word56/57/58，用来给"690ms 到底花在哪"定罪。
+     * 用 32K 时基，1ms 分辨率；三段相加约等于 word55 的整帧耗时。 */
+    g_flush_t_pixels = t1 - t0;
+    g_flush_t_dsi    = t2 - t1;
+    g_flush_t_wait   = w2_hal_millis() - t2;
 
 #ifdef W2_LCD_DIAG_TL
     /* 送帧后的时间序列快照。

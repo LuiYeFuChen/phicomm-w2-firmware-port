@@ -27,6 +27,10 @@ extern void usb_hisr(void);
 #ifdef W2_CLOCK_INIT
 #include "hal_clock.h"
 extern void SystemCoreClockUpdate(void);
+/* flush 分段计时（定义在 w2_lcd_nt35350.c），用于定位 690ms/帧 的去向 */
+extern volatile uint32_t g_flush_t_pixels;
+extern volatile uint32_t g_flush_t_dsi;
+extern volatile uint32_t g_flush_t_wait;
 #endif
 
 #ifdef W2_OFFICIAL_BOOT
@@ -388,6 +392,19 @@ static void rpt_update_late(uint32_t step)
      * 原本这里放 SystemCoreClock，实测读回恒 0（该变量没被
      * SystemCoreClockUpdate 更新过），没有诊断价值，换掉。 */
     g_rpt[54] = (uint32_t)w2_watchface_current();
+    /* word55：最近一次 flush 耗时（不是历史最大值）。
+     * word46 是 max，开机头 3 帧那两次 993ms 的 TE/idle 空转会永远留在里面，
+     * 光看它无法判断"降级之后到底快没快"。这一位是瞬时值，
+     * 用来验证性能优化是否真的生效：期望从 993 降到 50 以下。 */
+    g_rpt[55] = g_lv_flush_ms;
+    /* word56/57/58：flush 三段耗时（像素预处理 / DSI 送显 / FRAME_DONE 等待）。
+     * 三者之和 ≈ word55。用它们给"690ms 花在哪"定罪，不再靠猜：
+     *   pixels 大 → 逐像素圆裁剪是瓶颈（已做行级优化，仍大就查表化）
+     *   dsi    大 → apply_setting / CASET / 发 0x2C 里有隐藏等待
+     *   wait   大 → FRAME_DONE 每帧等满 50ms 却仍被调用很多次 */
+    g_rpt[56] = g_flush_t_pixels;
+    g_rpt[57] = g_flush_t_dsi;
+    g_rpt[58] = g_flush_t_wait;
     w2_dbg_feed();
     rpt_flush(step);
     w2_dbg_feed();
