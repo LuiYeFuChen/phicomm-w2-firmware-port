@@ -77,15 +77,32 @@ uint32_t w2_i2c_live_bus_mask(void);
 uint32_t w2_i2c_up_bus_mask(void);
 /* 实际选中的总线号（0/1/2），没有设备时返回 0 */
 uint8_t  w2_i2c_active_bus(void);
-/* 在指定总线上做一次 0x08..0x77 扫描，返回命中个数；bitmap 可为 NULL */
+/* 硬件控制器扫描（权威）：send/receive_polling 事务失败（含 NACK）返回
+ * ERROR（I2C_ENABLE_POLLING_TIMEOUT 已开启，不会卡死），所以命中即真 ACK。
+ * 位 bang 才有"上升沿慢导致的假 ACK"问题。 */
 uint32_t w2_i2c_scan_bus(uint8_t bus, uint32_t *bitmap, uint8_t bm_words);
-/* 同上，但用 GPIO 模拟 I2C 时序、真读 ACK 位。
- * HAL 不检查 ACK（NACK 也返回成功），所以只有这个才能判"器件在不在"。 */
+/* 同上，但用 GPIO 模拟 I2C 时序、真读 ACK 位。GPIO 模式下板上电平爬升慢，
+ * 会出现开头一串假 ACK——只作对照，不作结论。 */
 uint32_t w2_i2c_bb_scan(uint8_t bus, uint32_t *bitmap, uint8_t bm_words);
 /* 扫一条总线并把命中地址 printf 出来（开机 I2C 普查，日志经 CDC 出） */
 uint32_t w2_i2c_bb_scan_print(uint8_t bus);
 /* 开机普查结果的字符串（" n=X a=69 2E ..." 形式），SENS? 直接引用 */
 const char *w2_i2c_scan_str(uint8_t bus);
+/* 用硬件控制器扫一条总线、printf 并存字符串；返回命中个数 */
+uint32_t w2_i2c_hw_scan_print(uint8_t bus);
+/* 硬件控制器普查结果字符串（权威），SENS? 直接引用 */
+const char *w2_i2c_hwscan_str(uint8_t bus);
+/* 焊盘驱动测试：SCL/SDA 推挽推高能否读回高。推不高=被钳死（器件没供电） */
+void     w2_i2c_pad_drive_test(uint8_t bus);
+/* 焊盘驱动测试结果字符串 */
+const char *w2_i2c_pad_str(uint8_t bus);
+/* 内部上拉实验空闲电平记录字符串 */
+const char *w2_i2c_pull_str(uint8_t bus);
+/* 传感器供电探针结果（候选 GPIO 拉高后总线命中数），REPORT 里可查 */
+void     w2_i2c_sensor_power_probe(void);
+const char *w2_i2c_pwr_str(void);
+/* 传感器电源开关：GPIO22 拉高 = LDO 使能（真机实验实证） */
+void     w2_sensor_power(uint8_t on);
 /* 软件时序问一个器件是否真的 ACK（HAL 的读成功不代表存在） */
 bool     w2_i2c_ping(uint8_t addr7);
 bool     w2_i2c_ping_on(uint8_t bus, uint8_t addr7);

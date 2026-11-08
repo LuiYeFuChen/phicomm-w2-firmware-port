@@ -507,6 +507,62 @@ static bool bb_probe_addr(uint8_t scl, uint8_t sda, uint8_t addr7)
     return ack;
 }
 
+/* 焊盘驱动测试：把 SCL/SDA 先后当推挽输出推高再读回。
+ *   推得高（h=1）→ 线只是缺上拉/时序问题；
+ *   推不高（h=0）→ 被器件或短路**硬钳死**（典型：传感器没供电，
+ *   IO 口经 ESD 二极管把总线钳到 VDD+0.7V 以下）。
+ * 测完恢复官方表状态。结果存 s_pad_str 供 SENS? 查询。 */
+static char s_pad_str[W2_I2C_BUS_MAX][48];
+
+const char *w2_i2c_pad_str(uint8_t bus)
+{
+    if (bus >= W2_I2C_BUS_MAX) return "";
+    return s_pad_str[bus];
+}
+
+void w2_i2c_pad_drive_test(uint8_t bus)
+{
+    const w2_i2c_pins_t *p;
+    const w2_pin_cfg_t *c;
+    hal_gpio_data_t v = HAL_GPIO_DATA_LOW;
+    int scl_h, sda_h;
+
+    if (bus >= W2_I2C_BUS_MAX) {
+        return;
+    }
+    p = &g_i2c_pins[bus];
+    if (p->scl == W2_I2C_NO_PIN) {
+        return;
+    }
+
+    /* SCL 推高 */
+    hal_pinmux_set_function((hal_gpio_pin_t)p->scl, 0);
+    gpio_pad_input_enable(p->scl, true);
+    hal_gpio_set_direction((hal_gpio_pin_t)p->scl, HAL_GPIO_DIRECTION_OUTPUT);
+    hal_gpio_set_output((hal_gpio_pin_t)p->scl, HAL_GPIO_DATA_HIGH);
+    hal_gpt_delay_us(500);
+    hal_gpio_get_input((hal_gpio_pin_t)p->scl, &v);
+    scl_h = (v == HAL_GPIO_DATA_HIGH) ? 1 : 0;
+
+    /* SDA 推高 */
+    hal_pinmux_set_function((hal_gpio_pin_t)p->sda, 0);
+    gpio_pad_input_enable(p->sda, true);
+    hal_gpio_set_direction((hal_gpio_pin_t)p->sda, HAL_GPIO_DIRECTION_OUTPUT);
+    hal_gpio_set_output((hal_gpio_pin_t)p->sda, HAL_GPIO_DATA_HIGH);
+    hal_gpt_delay_us(500);
+    hal_gpio_get_input((hal_gpio_pin_t)p->sda, &v);
+    sda_h = (v == HAL_GPIO_DATA_HIGH) ? 1 : 0;
+
+    printf("[i2c] pad bus%u scl_h=%d sda_h=%d\r\n", (unsigned)bus, scl_h, sda_h);
+    snprintf(s_pad_str[bus], sizeof(s_pad_str[0]),
+             " scl_h=%d sda_h=%d", scl_h, sda_h);
+
+    c = pin_lookup(p->scl);
+    if (c) { pin_apply(c); }
+    c = pin_lookup(p->sda);
+    if (c) { pin_apply(c); }
+}
+
 /* 进入/退出软件时序模式：把两个脚切成 GPIO + 内部上拉，退出时恢复官方表状态 */
 static void bb_begin(uint8_t bus)
 {
@@ -637,6 +693,209 @@ const char *w2_i2c_scan_str(uint8_t bus)
 {
     if (bus >= W2_I2C_BUS_MAX) return "";
     return s_scan_str[bus];
+}
+
+/* 硬件控制器普查结果（权威）：send_polling 事务失败（含 NACK）返回 ERROR，
+ * 假 ACK 不存在——与位 bang 结果对照用。 */
+static char s_hwscan_str[W2_I2C_BUS_MAX][64];
+/* 内部上拉实验的空闲电平记录（boot 打印会被枚举冲掉，REPORT 里要看） */
+static char s_pull_str[W2_I2C_BUS_MAX][96];
+
+const char *w2_i2c_hwscan_str(uint8_t bus)
+{
+    if (bus >= W2_I2C_BUS_MAX) return "";
+    return s_hwscan_str[bus];
+}
+
+const char *w2_i2c_pull_str(uint8_t bus)
+{
+    if (bus >= W2_I2C_BUS_MAX) return "";
+    return s_pull_str[bus];
+}
+
+/* ---- 传感器供电探针 ----
+ * 背景：官方运行态 GPIO18/21/23 输出高、GPIO22 输出低，但 sensors 一律
+ * 探测不到（总线浮低=板级上拉接在传感器轨上、轨没电）。逐个候选脚拉高/
+ * 拉低，每变一次扫 bus0/bus2 记命中数——哪个脚让 n 变"正常"，哪个就是
+ * 传感器 LDO 使能。结果存 s_pwr_str，REPORT 里可查（boot 打印会被枚举冲掉）。 */
+static char s_pwr_str[160];
+
+const char *w2_i2c_pwr_str(void)
+{
+    return s_pwr_str;
+}
+
+/* 传感器电源开关：GPIO22 拉高 = 传感器 LDO 使能（真机实验实证）。
+ * 官方运行态 G22=0 是"运动功能未开时的省电态"，我们照抄官方引脚表导致
+ * 传感器一直没电——总线浮低（板级上拉接在传感器轨上）、全地址假 ACK。
+ * 开传感器后 bus0 从 n=112（死）变 n=0（活）。 */
+void w2_sensor_power(uint8_t on)
+{
+    hal_pinmux_set_function(HAL_GPIO_22, 0);
+    hal_gpio_set_direction(HAL_GPIO_22, HAL_GPIO_DIRECTION_OUTPUT);
+    hal_gpio_set_output(HAL_GPIO_22, on ? HAL_GPIO_DATA_HIGH : HAL_GPIO_DATA_LOW);
+}
+
+static uint32_t hw_scan_count(uint8_t bus)
+{
+    uint32_t bm[4];
+    return w2_i2c_scan_bus(bus, bm, 4u);
+}
+
+void w2_i2c_sensor_power_probe(void)
+{
+    /* {脚, 电平}：官方表 22=0 但也试 1；18/21/23 官方是 1，也试 0 */
+    static const struct { uint8_t pin; uint8_t lvl; } cands[] = {
+        { 18u, 1u }, { 21u, 1u }, { 22u, 1u }, { 23u, 1u },
+        { 22u, 0u }, { 18u, 0u }, { 21u, 0u }, { 23u, 0u },
+    };
+    uint32_t i;
+    uint32_t used = 0;
+    const w2_pin_cfg_t *c;
+
+    s_pwr_str[0] = '\0';
+    for (i = 0; i < sizeof(cands) / sizeof(cands[0]); i++) {
+        uint32_t n0, n2;
+        hal_gpio_data_t v;
+
+        /* 切 GPIO 输出、给电平（保持 20ms 让 LDO 起来） */
+        hal_pinmux_set_function((hal_gpio_pin_t)cands[i].pin, 0);
+        hal_gpio_set_direction((hal_gpio_pin_t)cands[i].pin, HAL_GPIO_DIRECTION_OUTPUT);
+        hal_gpio_set_output((hal_gpio_pin_t)cands[i].pin,
+                            cands[i].lvl ? HAL_GPIO_DATA_HIGH : HAL_GPIO_DATA_LOW);
+        hal_gpt_delay_ms(20);
+
+        n0 = hw_scan_count(0u);
+        hal_wdt_feed(HAL_WDT_FEED_MAGIC);
+        n2 = hw_scan_count(2u);
+        hal_wdt_feed(HAL_WDT_FEED_MAGIC);
+
+        printf("[i2c] pwr G%u=%u -> bus0 n=%u bus2 n=%u\r\n",
+               cands[i].pin, cands[i].lvl, (unsigned)n0, (unsigned)n2);
+        {
+            char tmp[40];
+            int tl = snprintf(tmp, sizeof(tmp), "G%u=%u:%u/%u ",
+                              cands[i].pin, cands[i].lvl,
+                              (unsigned)n0, (unsigned)n2);
+            if (used < sizeof(s_pwr_str) - (uint32_t)tl - 1u) {
+                snprintf(&s_pwr_str[used], (size_t)tl + 1u, "%s", tmp);
+                used += (uint32_t)tl;
+            }
+        }
+        /* 读回输入确认脚真的输出去了 */
+        gpio_pad_input_enable(cands[i].pin, true);
+        hal_gpio_get_input((hal_gpio_pin_t)cands[i].pin, &v);
+        printf("[i2c] pwr G%u din=%d\r\n", cands[i].pin,
+               (v == HAL_GPIO_DATA_HIGH) ? 1 : 0);
+
+        /* 恢复官方表状态 */
+        c = pin_lookup(cands[i].pin);
+        if (c) { pin_apply(c); }
+    }
+}
+
+uint32_t w2_i2c_hw_scan_print(uint8_t bus)
+{
+    uint32_t bm[4];
+    uint32_t n = 0;
+    uint32_t w, bit;
+    uint32_t used = 0;
+    /* 内部上拉候选：SDK clear_high_impedance 注释说 (1,1,1)=下拉，推测
+     * R1 是上/下拉选择位（1=下拉），上拉 = (1,1,0) 或 (1,0,1) 二选一。
+     * 背景：bus0 的上拉电阻疑似接在传感器电源轨上（轨关→整条总线浮低，
+     * 硬件扫描 112 地址全 ACK），必须先挂上内部上拉才能扫出真结果。 */
+    static const uint8_t combos[2][3] = { {1u,1u,0u}, {1u,0u,1u} };
+    const w2_i2c_pins_t *p = &g_i2c_pins[bus];
+    hal_gpio_data_t v;
+    uint32_t cb;
+
+    hal_wdt_feed(HAL_WDT_FEED_MAGIC);   /* 112 地址 x2 事务，防超时 */
+
+    s_hwscan_str[bus][0] = '\0';
+    s_pull_str[bus][0] = '\0';
+    used = 0;
+    if (p->scl == W2_I2C_NO_PIN) {
+        return 0;
+    }
+
+    for (cb = 0; cb < 2u; cb++) {
+        /* 切 GPIO 输入、开输入缓冲、挂候选上下拉，读回空闲电平 */
+        hal_pinmux_set_function((hal_gpio_pin_t)p->scl, 0);
+        hal_pinmux_set_function((hal_gpio_pin_t)p->sda, 0);
+        gpio_pad_input_enable(p->scl, true);
+        gpio_pad_input_enable(p->sda, true);
+        hal_gpio_set_direction((hal_gpio_pin_t)p->scl, HAL_GPIO_DIRECTION_INPUT);
+        hal_gpio_set_direction((hal_gpio_pin_t)p->sda, HAL_GPIO_DIRECTION_INPUT);
+        hal_gpio_set_pupd_register((hal_gpio_pin_t)p->scl,
+                                   combos[cb][0], combos[cb][1], combos[cb][2]);
+        hal_gpio_set_pupd_register((hal_gpio_pin_t)p->sda,
+                                   combos[cb][0], combos[cb][1], combos[cb][2]);
+        hal_gpt_delay_ms(5);   /* 内部上拉 ~75k，给足建立时间 */
+        hal_gpio_get_input((hal_gpio_pin_t)p->scl, &v);
+        int scl_h = (v == HAL_GPIO_DATA_HIGH);
+        hal_gpio_get_input((hal_gpio_pin_t)p->sda, &v);
+        int sda_h = (v == HAL_GPIO_DATA_HIGH);
+        printf("[i2c] pull bus%u (%u,%u,%u) scl=%d sda=%d\r\n",
+               (unsigned)bus, combos[cb][0], combos[cb][1], combos[cb][2],
+               scl_h, sda_h);
+        /* 存档：boot 打印会被 USB 枚举冲掉，REPORT 里要看 */
+        {
+            char tmp[48];
+            int tl = snprintf(tmp, sizeof(tmp), "p%u(%u%u%u):%d%d ",
+                              (unsigned)bus, combos[cb][0], combos[cb][1],
+                              combos[cb][2], scl_h, sda_h);
+            if (used < sizeof(s_pull_str[bus]) - (uint32_t)tl - 1u) {
+                snprintf(&s_pull_str[bus][used], (size_t)tl + 1u, "%s", tmp);
+                used += (uint32_t)tl;
+            }
+        }
+        hal_gpio_set_pupd_register((hal_gpio_pin_t)p->scl, 0u, 0u, 0u);
+        hal_gpio_set_pupd_register((hal_gpio_pin_t)p->sda, 0u, 0u, 0u);
+        hal_wdt_feed(HAL_WDT_FEED_MAGIC);
+
+        if (scl_h && sda_h) {
+            /* 这个组合把总线浮到高了：带着它切回 I2C 复用模式做硬件扫描
+             * （PUPD/RESEN 是焊盘级配置，切 pinmux 不丢）。 */
+            hal_gpio_set_pupd_register((hal_gpio_pin_t)p->scl,
+                                       combos[cb][0], combos[cb][1], combos[cb][2]);
+            hal_gpio_set_pupd_register((hal_gpio_pin_t)p->sda,
+                                       combos[cb][0], combos[cb][1], combos[cb][2]);
+            bb_end(bus);
+            n = w2_i2c_scan_bus(bus, bm, 4u);
+            printf("[i2c] hw bus%u pull=(%u,%u,%u) n=%u a:", (unsigned)bus,
+                   combos[cb][0], combos[cb][1], combos[cb][2],
+                   (unsigned)n);
+            used = (uint32_t)snprintf(s_hwscan_str[bus], sizeof(s_hwscan_str[0]),
+                                      "p(%u%u%u)", combos[cb][0], combos[cb][1],
+                                      combos[cb][2]);
+            for (w = 0; w < 4u && used < sizeof(s_hwscan_str[0]) - 8u; w++) {
+                for (bit = 0; bit < 32u && used < sizeof(s_hwscan_str[0]) - 8u; bit++) {
+                    if (bm[w] & (1u << bit)) {
+                        unsigned a = 0x08u + (w << 5) + bit;
+                        printf(" %02X", a);
+                        used += (uint32_t)snprintf(&s_hwscan_str[bus][used],
+                                                   sizeof(s_hwscan_str[0]) - used,
+                                                   " %02X", a);
+                    }
+                }
+            }
+            printf("\r\n");
+            /* 恢复：撤掉内部上拉，回到官方表状态 */
+            hal_gpio_set_pupd_register((hal_gpio_pin_t)p->scl, 0u, 0u, 0u);
+            hal_gpio_set_pupd_register((hal_gpio_pin_t)p->sda, 0u, 0u, 0u);
+            hal_wdt_feed(HAL_WDT_FEED_MAGIC);
+            return n;
+        }
+    }
+
+    /* 两个候选都拉不高：无上拉直接扫（结果作对照，全 ACK = 线浮低） */
+    bb_begin(bus);
+    bb_end(bus);
+    n = w2_i2c_scan_bus(bus, bm, 4u);
+    printf("[i2c] hw bus%u nopull n=%u\r\n", (unsigned)bus, (unsigned)n);
+    snprintf(s_hwscan_str[bus], sizeof(s_hwscan_str[0]), "nopull n=%u", (unsigned)n);
+    hal_wdt_feed(HAL_WDT_FEED_MAGIC);
+    return n;
 }
 
 uint32_t w2_i2c_bb_scan_print(uint8_t bus)

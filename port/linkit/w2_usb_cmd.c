@@ -93,7 +93,9 @@ static char            s_time_arg[32];   /* "TIME=" 之后的参数字串 */
  * w2_cdc_flush() 做唯一一次 DMA。这样一次 poll 内无论产生多少条输出（如
  * LOG 的 printf + OK），都合并成一次 TX DMA，不会在同端点连起两次 DMA 互相冲掉
  * （那正是 LOG 命令返回乱码的根因）。沿用官方 demo 的 stop+start DMA 机制。 */
-#define W2_CDC_TX_SZ 256u
+/* TX 累加缓冲：开机 I2C 普查在主循环起来前连续打印约 350 字节，256 会截断；
+ * 640 连 SENS? 的多段响应也能整批放下。 */
+#define W2_CDC_TX_SZ 640u
 ATTR_RWDATA_IN_NONCACHED_RAM static uint8_t s_tx[W2_CDC_TX_SZ];
 static volatile uint16_t s_tx_len;   /* 已累加长度 */
 
@@ -280,12 +282,34 @@ uint8_t w2_cdc_on_rx(const uint8_t *buf, uint32_t len)
 static void send_report(void)
 {
     uint32_t up = w2_hal_millis();
-    char line[64]; uint32_t i = 0;
+    char line[96]; uint32_t i = 0;
     put_str(line, &i, "W2 UP=");
     put_u32(line, &i, up);
     put_str(line, &i, "\r\n");
     line[i] = '\0';
     w2_cdc_send(line);
+    /* 开机 I2C 普查结果跟着 REPORT 一起走：boot 期的 printf 在 USB 枚举
+     * 完成前就被 DMA 冲掉，主机永远收不到；REPORT 按需生成、永远新鲜。 */
+    {
+        char cbuf[384]; uint32_t j = 0;
+        put_str(cbuf, &j, "HW0[");
+        put_str(cbuf, &j, w2_i2c_hwscan_str(0u));
+        put_str(cbuf, &j, "]\r\nHW2[");
+        put_str(cbuf, &j, w2_i2c_hwscan_str(2u));
+        put_str(cbuf, &j, "]\r\nPAD0[");
+        put_str(cbuf, &j, w2_i2c_pad_str(0u));
+        put_str(cbuf, &j, "]\r\nPAD2[");
+        put_str(cbuf, &j, w2_i2c_pad_str(2u));
+        put_str(cbuf, &j, "]\r\nPULL0[");
+        put_str(cbuf, &j, w2_i2c_pull_str(0u));
+        put_str(cbuf, &j, "]\r\nPULL2[");
+        put_str(cbuf, &j, w2_i2c_pull_str(2u));
+        put_str(cbuf, &j, "]\r\nPWR[");
+        put_str(cbuf, &j, w2_i2c_pwr_str());
+        put_str(cbuf, &j, "]\r\n");
+        cbuf[j] = '\0';
+        w2_cdc_send(cbuf);
+    }
 }
 
 static void send_batt(void)
@@ -356,8 +380,10 @@ static void send_stat(void)
 
 static void send_sens(void)
 {
-    /* 行缓冲放大：除 IMU 状态外还要带两条总线的开机普查结果 */
-    char line[224]; uint32_t i = 0;
+    /* 行缓冲放大：IMU 状态 + SCAN0/SCAN2 + HW0/HW2 + PAD0/PAD2 全部拼在
+     * 一行里发。此前 224 字节被这七段（约 300+ 字节）溢出——栈被砸、设备
+     * 崩溃、CDC 失联，表现为"一发 SENS? 就没然后了"。 */
+    char line[512]; uint32_t i = 0;
     uint8_t addr = w2_bmi160_addr();
 
     if (addr == 0u) {
@@ -382,6 +408,14 @@ static void send_sens(void)
     put_str(line, &i, w2_i2c_scan_str(0u));
     put_str(line, &i, " ]\r\nSCAN2[");
     put_str(line, &i, w2_i2c_scan_str(2u));
+    put_str(line, &i, " ]\r\nHW0[");
+    put_str(line, &i, w2_i2c_hwscan_str(0u));
+    put_str(line, &i, " ]\r\nHW2[");
+    put_str(line, &i, w2_i2c_hwscan_str(2u));
+    put_str(line, &i, " ]\r\nPAD0[");
+    put_str(line, &i, w2_i2c_pad_str(0u));
+    put_str(line, &i, " ]\r\nPAD2[");
+    put_str(line, &i, w2_i2c_pad_str(2u));
     put_str(line, &i, " ]\r\n");
     line[i] = '\0';
     w2_cdc_send(line);

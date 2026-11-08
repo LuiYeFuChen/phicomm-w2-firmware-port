@@ -1134,18 +1134,33 @@ void w2_app_main(void)
     W2_PROBE(0x001Fu);                    /* 蓝：port_init 之前 */
     w2_port_init();      w2_dbg_mark(W2_ST_PORT);
 
-    /* 2. 传感器初始化 */
+    /* 2. 传感器初始化。先开传感器电源（GPIO22 = LDO 使能，真机实验实证；
+     * 官方表里 G22=0 是省电态）。给 50ms 让 LDO 和器件上电稳定。 */
     W2_PROBE(0x07E0u);                    /* 绿：port_init 返回 */
+    w2_sensor_power(1u);
+    w2_hal_delay_ms(50);
     w2_bmi160_init();    w2_dbg_mark(W2_ST_BMI160);
     w2_yas533_init();    w2_dbg_mark(W2_ST_YAS533);
     w2_mt2511_init();    w2_dbg_mark(W2_ST_MT2511);
 
-    /* 开机 I2C 普查：逐总线位 bang 扫描并 printf（日志经 CDC 出）。
-     * 之前 CDC 命令版扫描一发就失联，改在 boot 里跑最可靠；逐总线分开
-     * 打印，哪条总线出问题日志能直接定位。 */
+    /* 开机 I2C 普查：先位 bang（对照用，GPIO 模式有假 ACK），再硬件控制器
+     * （权威，NACK 会返回错误）。位 bang 扫完会把引脚恢复成 I2C 复用模式，
+     * 所以硬件普查必须在它之后跑。逐总线分开打印，哪条总线出问题日志能
+     * 直接定位。 */
     w2_i2c_bb_scan_print(0u);
     w2_dbg_feed();
     w2_i2c_bb_scan_print(2u);
+    w2_dbg_feed();
+    w2_i2c_hw_scan_print(0u);
+    w2_dbg_feed();
+    w2_i2c_hw_scan_print(2u);
+    w2_dbg_feed();
+    /* 焊盘驱动测试：判 SDA 钳低是"缺上拉"还是"被器件钳死" */
+    w2_i2c_pad_drive_test(0u);
+    w2_i2c_pad_drive_test(2u);
+    w2_dbg_feed();
+    /* 传感器供电探针：候选 GPIO 逐个变电平后扫总线找 LDO 使能脚 */
+    w2_i2c_sensor_power_probe();
     w2_dbg_feed();
 
     /* 3. LVGL 初始化 */

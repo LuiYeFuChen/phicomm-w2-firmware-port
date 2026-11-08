@@ -60,22 +60,21 @@ bool w2_bmi160_init(void)
     g_chipid = 0;
 
     /* 两条总线 × 两个地址全试一遍：没有原理图时这是唯一可靠的定位方式。
-     * 记下最后读到的芯片 ID，即使不是 0xD1 也留在报告里，方便判断是
-     * "地址错"还是"根本不是这颗芯片"。 */
+     * 探测直接用硬件控制器读 CHIP_ID：send/receive_polling 在事务失败（含
+     * NACK）时返回 ERROR（I2C_ENABLE_POLLING_TIMEOUT 已开），所以"读成功"
+     * 即真 ACK——不再依赖软件位 bang ping（GPIO 模式电平爬升慢会出假 ACK，
+     * 之前就是被它骗到 0x69 上）。 */
     for (b = 0; b < 2u; b++) {
         for (i = 0; i < 2u; i++) {
-            /* 先用软件时序确认这个地址真的会 ACK——HAL 的读不检查 ACK，
-             * 对不存在的器件也会"成功"并读回 0x00，不能拿它当判据。 */
-            if (!w2_i2c_ping_on(buses[b], cand[i])) {
-                continue;
+            id = 0;
+            if (!w2_i2c_read_reg_on(buses[b], cand[i], BMI160_CHIP_ID, &id)) {
+                continue;   /* NACK：地址上没有器件 */
             }
             g_bus = buses[b];
             g_addr = cand[i];
-            if (w2_i2c_read_reg_on(buses[b], cand[i], BMI160_CHIP_ID, &id)) {
-                g_chipid = id;
-                if (id == BMI160_CHIP_ID_VALUE) {
-                    goto found;
-                }
+            g_chipid = id;
+            if (id == BMI160_CHIP_ID_VALUE) {
+                goto found;
             }
         }
     }

@@ -46,7 +46,9 @@ def send_brom(port):
     s.close()
 
 def wait_cdc(timeout=45):
-    """等设备复位完 -> 过 BROM 窗口(7~15s) -> CDC 就绪 -> REPORT 校验。"""
+    """等设备复位完 -> 过 BROM 窗口(7~15s) -> CDC 就绪 -> REPORT 校验。
+    顺带把第一批收到的字节（含开机 I2C 普查打印）存档到 _boot_census.txt，
+    那些打印只发一次、没接住就没了。"""
     t0 = time.time()
     while time.time() - t0 < timeout:
         try:
@@ -54,8 +56,14 @@ def wait_cdc(timeout=45):
             time.sleep(0.3)
             s.reset_input_buffer()
             s.write(b'REPORT\r\n'); time.sleep(0.6)
-            r = s.read(64); s.close()
+            r = s.read(1024); s.close()
             if b'W2 UP=' in r:
+                try:
+                    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                           '_boot_census.txt'), 'wb') as f:
+                        f.write(r)
+                except Exception:
+                    pass
                 return True
         except Exception:
             pass
