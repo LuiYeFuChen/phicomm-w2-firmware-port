@@ -66,6 +66,7 @@ extern void usb_boot_init(void);
 /* LVGL 显示/输入回调（在 port 层绑定） */
 extern void w2_lvgl_disp_init(void);
 extern void w2_lvgl_indev_init(void);
+extern void w2_cache_init(void);   /* T08：port/linkit/w2_cache.c */
 
 /* USB CDC 诊断（W2_USB_LOG 打开时才有意义，落在报告 word65/66） */
 static volatile uint32_t g_usb_init_rc;    /* usb_init() 是否返回 true */
@@ -697,7 +698,8 @@ uint32_t w2_stat_lv_free(void)
 
 /* ---- 熄屏 / 唤醒（伪睡眠，W2_SLEEP_ENABLE 时启用）----
  * 无操作超时 -> 背光 0 + 停 LVGL 定时器（面板靠自身刷新保持画面）；
- * 任意按键 -> 恢复背光 + 重启定时器 + 触发一次重绘。
+ * 任意按键 -> 先把新帧推上屏，再恢复背光（第一帧就是当前时间，不会先闪
+ *             一下睡前的旧画面）。
  * 真 halt_sleep_manager 深度睡眠风险高，先做这版稳的。
  * 唤醒安全性：按键经 w2_btn_poll() 主循环轮询（不依赖 LVGL 定时器），
  * 熄屏时主循环照跑，所以按键回调仍会触发，唤醒路径不会被一起停掉。 */
@@ -712,7 +714,28 @@ uint32_t w2_stat_lv_free(void)
 #endif
 static uint32_t s_last_act_ms;
 static uint8_t  s_sleeping;
+static uint8_t  s_wake_pend;      /* 已唤醒、等第一帧上屏后再开背光 */
+static uint8_t  s_wake_swallow;   /* 睡着时开始的那次按键：整段吞掉直到松开 */
 #endif
+
+/* 唤醒时把 RTC 当前时间合进表盘状态并提交（1Hz 分支同一套字段逻辑）。
+ * set_state() 内部会标脏触发重绘；只动时间字段，不动电量/定位。 */
+static void watch_state_sync_time(void)
+{
+    w2_watch_state_t st = *w2_watchface_get_state();
+    w2_datetime_t dt;
+    if (w2_time_get(&dt)) {
+        st.hour    = dt.hour;
+        st.minute  = dt.minute;
+        st.second  = dt.second;
+        st.day     = dt.day   ? dt.day   : st.day;
+        st.month   = dt.month ? dt.month : st.month;
+        st.year    = dt.year;
+        st.weekday = dt.weekday;
+    }
+    w2_watchface_set_state(&st);
+    w2_watchface_tick_1s();
+}
 
 /* STAT? 查询熄屏状态：W2_SLEEP_ENABLE 未开时恒 0（w2_usb_cmd.c 调用） */
 uint32_t w2_stat_sleeping(void)
@@ -735,13 +758,31 @@ static void on_power_key(w2_btn_event_t ev, uint32_t held_ms)
 #endif
 
 #ifdef W2_SLEEP_ENABLE
-    /* 任意按键都算"有活动"；若正处于熄屏态则先唤醒 */
+    /* 任意按键都算"有活动"；若正处于熄屏态则先唤醒。
+     * 唤醒顺序（保证第一帧就是当前时间）：
+     *   ① 同步 RTC 时间进表盘状态（set_state 内部会标脏）
+     *   ② 整屏 invalidate 兜底
+     *   ③ 背光先不开 —— 置 s_wake_pend，等主循环 lv_timer_handler() 把
+     *      新帧真正推上屏之后再点亮，用户不会看到睡前旧画面闪一下。 */
     s_last_act_ms = w2_hal_millis();
     if (s_sleeping) {
         s_sleeping = 0;
+        s_wake_pend = 1;
+        s_wake_swallow = 1;
         lv_timer_enable(true);
-        w2_display_set_brightness(W2_LCD_BL_DEFAULT);
-        lv_obj_invalidate(lv_scr_act());   /* 触发一次重绘 */
+        watch_state_sync_time();
+        lv_obj_invalidate(lv_scr_act());
+    }
+    /* 睡着时开始的那次按键整段吞掉：PRESS/SHORT/LONG 都不执行操作，
+     * 松开（RELEASE）才解除。只吞第一个事件不够——一次短按实际会发
+     * PRESS+SHORT+RELEASE 三个事件，只挡 PRESS 的话 SHORT 仍会换表盘
+     * （这正是"一按既亮屏又切换"的原因）。睡着时长按也只是唤醒，
+     * 松开后重新长按才关机，与官方表交互一致。 */
+    if (s_wake_swallow) {
+        if (ev == W2_BTN_RELEASE) {
+            s_wake_swallow = 0;
+        }
+        return;
     }
 #endif
 
@@ -900,6 +941,12 @@ void w2_app_main(void)
     hal_clock_init();
     SystemCoreClockUpdate();
 #endif
+
+    /* T08：开 CPU cache（官方 sys_init.c 的 cache_init() 移植，见 w2_cache.c）。
+     * 只把 flash(XIP) 和 VRAM 配成 cacheable；帧缓冲/CDC 缓冲都在非缓存段，
+     * RAM 本就不在区域表里，无 DMA 一致性风险。放最前面，让后续所有初始化
+     * 代码也吃到 XIP 加速。 */
+    w2_cache_init();
 
     /* 0. 最先立日志 + 开看门狗。之后任何一步卡死，8 秒后芯片复位，
      *    BROM 重新出现，那时读 RAM 进度槽就知道停在哪一阶段（见 w2_dbg.h）。 */
@@ -1220,6 +1267,15 @@ void w2_app_main(void)
         if (now >= 8000) { printf("[sim] 仿真运行约 8 秒后退出\n"); break; }
 #endif
         lv_timer_handler();               /* 驱动 LVGL */
+
+#ifdef W2_SLEEP_ENABLE
+        /* 唤醒收尾：上面的 lv_timer_handler() 已把新帧推上屏（flush 阻塞到
+         * 帧完成），此时才点亮背光——用户看到的第一帧就是当前时间。 */
+        if (s_wake_pend) {
+            s_wake_pend = 0;
+            w2_display_set_brightness(W2_LCD_BL_DEFAULT);
+        }
+#endif
 
 #ifdef W2_BOOT_REPORT
         /* 报告定期回写：按键事件数 / 表盘切换次数只有操作后才有值，
