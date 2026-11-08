@@ -67,6 +67,11 @@ extern void usb_boot_init(void);
 extern void w2_lvgl_disp_init(void);
 extern void w2_lvgl_indev_init(void);
 
+/* USB CDC 诊断（W2_USB_LOG 打开时才有意义，落在报告 word65/66） */
+static volatile uint32_t g_usb_init_rc;    /* usb_init() 是否返回 true */
+static volatile uint32_t g_usb_state;      /* 枚举结束时的 USB 设备状态 */
+static volatile uint32_t g_usb_hisr_cnt;   /* boot 阶段轮询次数 */
+
 static lv_disp_draw_buf_t g_draw_buf;
 /* LVGL 的绘制缓冲：**必须整屏一份、且放在非缓存 RAM**。
  *
@@ -455,6 +460,13 @@ static void rpt_update_late(uint32_t step)
      * （表盘内容本来每秒才变一次）。 */
     g_rpt[61] = g_lv_flush_cnt;
     g_rpt[62] = w2_hal_millis();
+    /* word65/66：USB CDC 枚举诊断。
+     *   word65 = usb_init() 返回码(1=OK) | (USB 设备状态 << 8)
+     *   word66 = boot 阶段 usb_hisr 轮询次数（60000 = 没枚举成功、跑满上限）
+     * DEVSTATE_CONFIG = 3（usb.h 枚举：DEFAULT=0 / SET_ADDRESS=1 /
+     * ADDRESS=2 / CONFIG=3）；读到 3 就说明主机已完成配置。 */
+    g_rpt[65] = g_usb_init_rc | (g_usb_state << 8);
+    g_rpt[66] = g_usb_hisr_cnt;
     w2_dbg_feed();
     rpt_flush(step);
     w2_dbg_feed();
@@ -902,27 +914,11 @@ void w2_app_main(void)
 #endif
 
 #ifdef W2_USB_LOG
-    /* 官方 demo 的 prvSetupHardware() 里 hal_nvic_init() 是标配，
-     * 而本工程此前从未调用过它 —— 中断根本没被初始化。 */
-    hal_nvic_init();
-    /* 官方 usb_cdc_demo 的 main() 里明确开了这两处全局中断；USB 枚举靠中断
-     * 驱动，PRIMASK 一直是 1 的话 usb_hisr() 也等不到任何事件。 */
-    __asm volatile ("cpsie i" ::: "memory");
-    __asm volatile ("cpsie f" ::: "memory");
-
-    /* 强制 USB 初始化，**不调用 usb_boot_init()**。
-     * 后者开头有 if (is_vusb_ready())，那个函数读 PMU 的 CHRDET 判断 USB
-     * 供电；W2 用 MT6385，与 HDK 参考板 PMU 不同，读不到就把整个 usb_init()
-     * 跳过了。这里 USB 线肯定插着（BROM 刚枚举过），直接初始化即可。
-     * usb_hisr() 是轮询式 HISR，无调度器也能把枚举跑完。 */
-    if (usb_init()) {
-        uint32_t guard;
-        for (guard = 0u;
-             guard < 200000u && USB_Get_Device_State() != DEVSTATE_CONFIG;
-             guard++) {
-            usb_hisr();
-        }
-    }
+/* USB CDC 初始化已移到 w2_pmu_init() 之后：usb_init() 内部会调
+ * hal_sleep_manager_lock_sleep()，而 sleep manager 由 w2_pmu_init() 初始化；
+ * 电源键中断也在那里注册。放在这里（板级初始化刚完、外设还没起）会踩到
+ * 两处未初始化的状态，是历史上 USB-1/2/3 三版都枚举失败的嫌疑之一。
+ * 见后面 "USB CDC-ACM 日志通道" 一段。 */
 #endif
 
     /* 时间基准必须最先就绪：后面所有初始化都要靠它做延时 */
@@ -941,6 +937,42 @@ void w2_app_main(void)
      *   hal_charger_meter_init()   —— AUXADC 电量计，w2_pmu_get_battery() 的数据源。 */
     w2_pmu_init();       w2_dbg_mark(W2_ST_PMU);
     w2_display_init();   w2_dbg_mark(W2_ST_DISPLAY);
+
+#ifdef W2_USB_LOG
+    /* ---- USB CDC-ACM 日志通道 ----
+     * 放在 w2_pmu_init() 之后，两个前置条件才成立：
+     *   · usb_init() 内部调 hal_sleep_manager_lock_sleep()，依赖 sleep manager
+     *   · 电源键中断已在 w2_pmu_init() 里注册，不能再被 hal_nvic_init() 重置
+     * 板级初始化块（W2_OFFICIAL_BOOT）已经做过 hal_nvic_init() + cpsie i，
+     * 这里只补 demo 要求的 fault IRQ，不重复初始化 NVIC。
+     *
+     * 不走 usb_boot_init()：它开头的 is_vusb_ready() 读 MT6385 的 CHRDET，
+     * W2 上读不到，会把整个 usb_init() 跳过。USB 线此刻必然插着（BROM 刚
+     * 枚举过），直接初始化。
+     *
+     * usb_hisr() 是"读并清中断状态"的轮询式 HISR；官方 demo 在 boot 阶段
+     * 靠它把枚举跑完，之后由 USB20_IRQn 中断继续驱动。我们两处都做：
+     * 这里轮询到 DEVSTATE_CONFIG，主循环里每轮再调一次兜底（无 RTOS 时
+     * 中断万一没挂上也能靠轮询维持枚举）。 */
+    __asm volatile ("cpsie f" ::: "memory");
+
+    g_usb_init_rc = usb_init() ? 1u : 0u;
+    g_usb_hisr_cnt = 0u;
+    if (g_usb_init_rc) {
+        /* 上限 60000 次（demo 用 103000）；每轮喂狗，避免 WDT 在枚举等待
+         * 期间把板子复位。超时也不阻塞启动，报告里能看到实际状态。 */
+        for (g_usb_hisr_cnt = 0u;
+             g_usb_hisr_cnt < 60000u &&
+             USB_Get_Device_State() != DEVSTATE_CONFIG;
+             g_usb_hisr_cnt++) {
+            usb_hisr();
+            if ((g_usb_hisr_cnt & 0x3FFu) == 0u) {
+                w2_dbg_feed();
+            }
+        }
+    }
+    g_usb_state = (uint32_t)USB_Get_Device_State();
+#endif
 
     /* 背光开起来：走 PMU ISINK 通道 0（实测唯一有效的通路）。
      * 亮度先给 60%，翻拍和肉眼看都够；要调就改这个数。
@@ -1095,6 +1127,12 @@ void w2_app_main(void)
         /* 喂狗放在最前面：hal_wdt_disable() 在这颗芯片上无效（实测万次仍然
          * 15 秒复位），不喂狗就会跑 15 秒后自动重启，永远停在初始化阶段。 */
         w2_dbg_feed();
+
+#ifdef W2_USB_LOG
+        /* 无 RTOS：中断万一没挂上，靠主循环轮询维持 USB 枚举与 CDC 收发。
+         * usb_hisr() 自带"读并清"，没有事件时是极短的寄存器读，不阻塞。 */
+        usb_hisr();
+#endif
 
         uint32_t now = w2_hal_millis();
 

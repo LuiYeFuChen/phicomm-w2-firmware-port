@@ -164,6 +164,18 @@ else
 ARM_CFLAGS += -DW2_LCD_OFFICIAL_24BPP=0 -DW2_LCD_SWAP_RG=1 -DW2_LCD_CPU_PIXFIX=1
 endif
 
+# ---- USB CDC-ACM 日志通道（2026-11-09 试开） ----
+# W2_USB_LOG ?= 0 关闭（一条命令即可回退）：
+#       make clean && make W2_USB_LOG=0 && make verify W2_USB_LOG=0
+# 官方固件插线就枚举出 0E8D:0023 两个 COM 口；自研固件一直没编这段初始化。
+# 打开后 main.c 在 w2_pmu_init() 之后强制 usb_init()（绕过 MT6385 读不到的
+# is_vusb_ready），并在主循环持续调 usb_hisr() 维持枚举。
+# 枚举结果落在自检报告 word65/66，不开串口也能从 BROM 读回判断。
+W2_USB_LOG ?= 1
+ifeq ($(W2_USB_LOG),1)
+ARM_CFLAGS += -DW2_USB_LOG
+endif
+
 # ---- 诊断开关（默认全关，需要时再逐条打开） ----
 # W2_BOOT_REPORT  —— 开机自检报告：写 flash（0x08380000 起）记录构建指纹、
 #                    各外设 init 结果、I2C 扫描位图、PMU 快照、LVGL 单次 flush
