@@ -39,6 +39,13 @@ static void sdk_power(bool on)
 
 void w2_gnss_port_init(void)
 {
+    /* MVP 默认关闭：当前板级配置用的是 HAL_UART_1 + GPIO_7，而官方 HDK 的
+     * GNSS 实际在 HAL_UART_3（pin2/3）。开着会在开机对着一条没引出的 UART
+     * 做 init，浪费时间且可能报错。需要 GNSS 时定义 W2_GNSS_ENABLE 再调。 */
+#ifndef W2_GNSS_ENABLE
+    return;
+#endif
+
     hal_uart_config_t cfg = {
         .baudrate    = HAL_UART_BAUDRATE_9600,   /* 枚举值，不是裸数字 9600 */
         .word_length = HAL_UART_WORD_LENGTH_8,

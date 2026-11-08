@@ -14,11 +14,15 @@
     python tools/w2_reflash.py COM8       # 指定端口
     python tools/w2_reflash.py --bin path/to/app.bin
 """
-import time, serial, subprocess, os, sys
+import time, serial, subprocess, os, sys, shutil
 
 WIN = r'C:\Users\Clevo\WorkBuddy\2026-11-02-14-00-13\_tools\IoT_Flash_Tool\win'
 DEFAULT_PORT = 'COM7'
 MAX_TRIES = 8
+
+# 仓库根目录（tools/ 的上一级）；默认刷最新构建产物，避免误刷陈旧镜像
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+DEFAULT_BIN = os.path.join(REPO, 'build', 'w2_firmware.bin')
 
 def coda_flash(port, timeout=18):
     log = os.path.join(WIN, 'flash_reflash.log')
@@ -64,10 +68,15 @@ def main():
     for a in sys.argv[1:]:
         if a.startswith('--bin'):
             binarg = a.split('=', 1)[1] if '=' in a else None
+    if not binarg:
+        # 未显式指定 --bin 时，默认用仓库最新构建产物
+        if os.path.exists(DEFAULT_BIN):
+            binarg = DEFAULT_BIN
+        else:
+            print('[reflash] 警告：未找到默认镜像 %s，将直接刷工具目录现有 w2_app.bin' % DEFAULT_BIN, flush=True)
     if binarg:
-        import shutil
         shutil.copy(binarg, os.path.join(WIN, 'w2_app.bin'))
-        print('[reflash] 已用指定镜像覆盖 w2_app.bin', flush=True)
+        print('[reflash] 已用镜像 %s 覆盖 w2_app.bin' % binarg, flush=True)
 
     print('[reflash] 目标端口 %s，开始自主刷机（最多 %d 次）...' % (port, MAX_TRIES), flush=True)
     for i in range(MAX_TRIES):

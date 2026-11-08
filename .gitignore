@@ -32,3 +32,6 @@ desktop.ini
 # Python 缓存（PC 侧工具产生）
 *.pyc
 __pycache__/
+
+# 逆向分析中间产物（flash dump / 反汇编，体积大且与本仓库源码无关）
+_re/

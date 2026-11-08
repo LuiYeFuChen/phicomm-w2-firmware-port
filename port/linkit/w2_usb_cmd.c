@@ -2,7 +2,7 @@
  * USB CDC 串口命令通道（无 RTOS，轮询式）
  *
  * 目的：PC 端发一条命令就能让设备自己操作，从而自动完成
- *       刷机 / 软复位 / 读状态，不再需要人工反复拔插 USB。
+ *       刷机 / 软复位 / 读状态 / 设时间，不再需要人工反复拔插 USB。
  *
  * 两条独立的触发路径：
  *
@@ -17,10 +17,14 @@
  *
  *  B. CDC 数据命令（在 USB_Acm_BulkOut_Hdr 里挂了一行钩子 w2_cdc_on_rx）
  *     显式字符串命令，最明确、不会误触发：
- *       "BROM" -> 拉低 GPIO_B2(=GPIO20) 并软件复位 -> 强制进 BootROM 下载模式
- *                 （稳定等待 coda，不会 7~15s 后跳走）。这是自主刷机入口。
- *       "RESET"-> 软件复位回应用态（同 DTR 脉冲）
+ *       "BROM"  -> 拉低 GPIO_B2(=GPIO20) 并软件复位 -> 强制进 BootROM 下载模式
+ *                  （稳定等待 coda，不会 7~15s 后跳走）。这是自主刷机入口。
+ *       "RESET" -> 软件复位回应用态（同 DTR 脉冲）
  *       "REPORT"-> 回一行状态（uptime / 启动次数等）
+ *       "BATT?" -> 回电量（mV / 百分比 / 是否充电）
+ *       "TIME?" -> 回当前 RTC（YYYY-MM-DD HH:MM:SS W<星期>）
+ *       "TIME=YYYY-MM-DD HH:MM:SS" -> 设置 RTC
+ *       "STAT?" -> 回运行期读数（uptime / flush ms / flushmax / LVGL 剩余堆）
  *     普通数据（非命令）原样回显，保持 CDC 调试通道可用。
  *
  * 关于「强制进 BROM」：MT2523 的 BootROM 是 mask ROM，上电瞬间若看到
@@ -28,14 +32,25 @@
  *   GPIO 并输出低，再触发 WDT 复位，复位后 BROM 即进入下载模式，PC 端
  *   预先挂好的刷机 watcher 自动抓。详见 docs/U盘模式与刷写通道.md。
  *   依据：GPIO_B2 = HAL_GPIO_20（datasheet Table 6.4-1 + SDK 枚举双重印证）。
+ *
+ * 关于 printf 输出：_write()（newlib 系统调用）会把 printf 内容交给
+ *   w2_cdc_write()，存入非缓存累加缓冲，由 w2_usb_cmd_poll() 每轮主循环
+ *   经 CDC 批量端点发出，从而 PC 端能从 USB 串口读到固件日志。
  * ================================================================== */
 #include "usbacm_drv.h"
 #include "hal_wdt.h"
 #include "hal_gpio.h"   /* 内含 hal_pinmux_define.h 与 hal_pinmux_set_function 声明 */
 #include "memory_attribute.h"  /* ATTR_RWDATA_IN_NONCACHED_RAM：CDC 发送缓冲必须非缓存 */
+#include <stdio.h>      /* printf / setvbuf：LOG 命令与开机日志经 CDC 发出 */
+#include "hal/w2_hal.h"  /* w2_datetime_t / w2_time_get/set / w2_pmu_get_battery* / w2_pmu_is_charging */
 
 /* USB 栈里的全局结构体（usbacm_drv.c:48，非 static） */
 extern UsbAcm_Struct g_UsbACM;
+
+/* 运行期读数由 main.c 提供（g_lv_flush_ms 等是 main.c 的静态量，这里只声明） */
+extern uint32_t w2_stat_flush_ms(void);
+extern uint32_t w2_stat_flush_ms_max(void);
+extern uint32_t w2_stat_lv_free(void);
 
 #define W2_CMD_DTR_BIT       0x01u
 #define W2_CMD_DTR_HOLD_MS   600u    /* DTR 高电平最短持续时间 */
@@ -55,41 +70,93 @@ static uint8_t  s_high_enough;
 static volatile uint8_t s_cmd_brom;
 static volatile uint8_t s_cmd_reset;
 static volatile uint8_t s_cmd_report;
+static volatile uint8_t s_cmd_batt;
+static volatile uint8_t s_cmd_time_q;
+static volatile uint8_t s_cmd_time_set;
+static volatile uint8_t s_cmd_stat;
+static volatile uint8_t s_cmd_log;
+static char            s_time_arg[32];   /* "TIME=" 之后的参数字串 */
+
+/* ---- printf / 命令输出累加缓冲（非缓存，USB DMA 直接读）----
+ * 所有发送（命令响应、printf 日志）都先追加到 s_tx；主循环每轮只调一次
+ * w2_cdc_flush() 做唯一一次 DMA。这样一次 poll 内无论产生多少条输出（如
+ * LOG 的 printf + OK），都合并成一次 TX DMA，不会在同端点连起两次 DMA 互相冲掉
+ * （那正是 LOG 命令返回乱码的根因）。沿用官方 demo 的 stop+start DMA 机制。 */
+#define W2_CDC_TX_SZ 256u
+ATTR_RWDATA_IN_NONCACHED_RAM static uint8_t s_tx[W2_CDC_TX_SZ];
+static volatile uint16_t s_tx_len;   /* 已累加长度 */
+
+/* 必须是外部链接（非 static）：w2_syscalls.c 的 _write() 也调它，需要跨文件可见。 */
+void w2_cdc_write(const char *s, int len);
 
 /* ------------------------------------------------------------------
- * CDC 接收钩子：在 USB_Acm_BulkOut_Hdr() 里被调用（ISR/HISR 上下文）。
- * 返回 1 表示命令已处理（调用方不再回显），返回 0 表示普通数据（回显）。
- * 这里只置标志，不做事，避免在中断里做 GPIO / 复位等重操作。
+ * 数字 / 字符串拼接到行缓冲（避免引入 snprintf）
  * ------------------------------------------------------------------ */
-uint8_t w2_cdc_on_rx(const uint8_t *buf, uint32_t len)
+static void put_u32(char *b, uint32_t *i, uint32_t v)
 {
-    if (len < 4u) {
-        return 0u;
-    }
-    /* 比较前缀，忽略大小写与结尾的 \r \n */
-    uint8_t a = (uint8_t)((buf[0] | 0x20u));
-    uint8_t b = (uint8_t)((buf[1] | 0x20u));
-    uint8_t c = (uint8_t)((buf[2] | 0x20u));
-    uint8_t d = (uint8_t)((buf[3] | 0x20u));
-
-    if (a == 'b' && b == 'r' && c == 'o' && d == 'm') {
-        s_cmd_brom = 1u;
-        return 1u;
-    }
-    if (a == 'r' && b == 'e' && c == 's' && d == 't') {
-        s_cmd_reset = 1u;
-        return 1u;
-    }
-    if (a == 'r' && b == 'e' && c == 'p' && d == 'o') {
-        s_cmd_report = 1u;
-        return 1u;
-    }
-    return 0u;   /* 普通数据，调用方回显 */
+    if (v == 0u) { b[(*i)++] = '0'; return; }
+    char t[12]; int n = 0;
+    while (v) { t[n++] = (char)('0' + (v % 10u)); v /= 10u; }
+    while (n)  { b[(*i)++] = t[--n]; }
+}
+static void put_u2(char *b, uint32_t *i, uint32_t v)
+{
+    b[(*i)++] = (char)('0' + (v / 10u));
+    b[(*i)++] = (char)('0' + (v % 10u));
+}
+static void put_str(char *b, uint32_t *i, const char *s)
+{
+    while (*s) { b[(*i)++] = *s++; }
 }
 
 /* ------------------------------------------------------------------
- * 强制进 BootROM 下载模式：GPIO_B2 拉低 + WDT 复位。
- * 复位后 BROM 看到 strap 为低，稳定停留在下载模式等待 coda。
+ * 通过 CDC 批量端点发一行（主循环上下文）
+ * 统一走累加缓冲：w2_cdc_write 入队，w2_cdc_flush() 在主循环里做唯一一次 DMA。
+ * 这样无论一次 poll 里要回多少条响应（如 LOG 的 printf + OK），都只产生
+ * 一次 TX DMA，不会在同端点连起两次 DMA 互相冲掉。
+ * ------------------------------------------------------------------ */
+static void w2_cdc_send(const char *s)
+{
+    uint32_t len = 0;
+    while (s[len]) {
+        len++;
+    }
+    w2_cdc_write(s, (int)len);
+}
+
+/* printf -> CDC：把数据塞进累加缓冲；真正发出在主循环 w2_cdc_flush()。
+ * 在 USB 还没起来（txpipe 为空）之前调用也安全：数据留在缓冲里，
+ * 等 USB 就绪后下一轮 flush 自然发出（所以能看到开机早期日志）。 */
+void w2_cdc_write(const char *s, int len)
+{
+    for (int i = 0; i < len; i++) {
+        if (s_tx_len >= W2_CDC_TX_SZ) {
+            break;   /* 满了，丢弃（调试日志允许丢） */
+        }
+        s_tx[s_tx_len++] = (uint8_t)s[i];
+    }
+}
+
+/* 主循环每轮调用：把累加缓冲做一次 DMA 发出（沿用官方 demo 的 stop+start 机制）。
+ * 一个 poll 只起一次 TX DMA，即使上轮 DMA 尚未完成，stop 会先中止它再以新数据
+ * 重启，避免同端点两次 DMA 叠加产生乱码。USB 未就绪时数据留在 s_tx，下轮再发。 */
+static void w2_cdc_flush(void)
+{
+    if (s_tx_len == 0u) {
+        return;
+    }
+    if (g_UsbACM.txpipe == NULL) {
+        return;   /* USB 未就绪：数据留在 s_tx，等就绪后下一轮发出 */
+    }
+    hal_usb_stop_dma_channel(g_UsbACM.txpipe->byEP, HAL_USB_EP_DIRECTION_TX);
+    hal_usb_start_dma_channel(g_UsbACM.txpipe->byEP, HAL_USB_EP_DIRECTION_TX,
+                             HAL_USB_EP_TRANSFER_BULK, s_tx, s_tx_len,
+                             NULL, KAL_TRUE, HAL_USB_DMA1_TYPE);
+    s_tx_len = 0u;
+}
+
+/* ------------------------------------------------------------------
+ * 强制进 BootROM 下载模式：GPIO_B2 拉低 + WDT 复位
  * ------------------------------------------------------------------ */
 static void w2_enter_brom(void)
 {
@@ -101,59 +168,186 @@ static void w2_enter_brom(void)
 }
 
 /* ------------------------------------------------------------------
- * 通过 CDC 批量端点发一行状态（主循环上下文）。
- * 复用 demo 的 DMA 发送机制（与回显同一路径）。
+ * 解析 "YYYY-MM-DD HH:MM:SS" 为 w2_datetime_t（同时算出星期）。
+ * 返回 1 成功，0 格式不对。
  * ------------------------------------------------------------------ */
-static void w2_cdc_send(const char *s)
+static uint8_t dig2(const char *p)
 {
-    uint32_t len = 0;
+    return (uint8_t)(((uint8_t)(p[0] - '0') * 10u) + (uint8_t)(p[1] - '0'));
+}
+static uint16_t dig4(const char *p)
+{
+    return (uint16_t)(dig2(p) * 100u + dig2(p + 2));
+}
+/* 返回 0=周日 … 6=周六（与 w2_datetime_t 约定一致） */
+static uint8_t day_of_week(uint16_t y, uint8_t m, uint8_t d)
+{
+    static const uint8_t t[12] = {0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4};
+    if (m < 3) { y--; }
+    return (uint8_t)((y + y / 4 - y / 100 + y / 400 + t[m - 1] + d) % 7u);
+}
+static uint8_t parse_time_arg(const char *s, w2_datetime_t *t)
+{
+    /* 至少需要 19 个字符：YYYY-MM-DD HH:MM:SS */
     const char *p = s;
-    /* 必须与 demo 的 data[] 一样放在非缓存区，否则 USB DMA 读到的是物理 RAM 里的旧值（全零） */
-    ATTR_RWDATA_IN_NONCACHED_RAM static uint8_t s_tx[128];
-
-    while (s[len] && len < (sizeof(s_tx) - 1u)) {
-        s_tx[len] = (uint8_t)s[len];
-        len++;
+    uint8_t have = 0;
+    while (*p && have < 19) { p++; have++; }
+    if (have < 19) {
+        return 0u;
     }
-    if (len == 0u) {
+    t->year   = dig4(s + 0);
+    t->month  = dig2(s + 5);
+    t->day    = dig2(s + 8);
+    t->hour   = dig2(s + 11);
+    t->minute = dig2(s + 14);
+    t->second = dig2(s + 17);
+    t->weekday = day_of_week(t->year, t->month, t->day);
+    return 1u;
+}
+
+/* ------------------------------------------------------------------
+ * CDC 接收钩子：在 USB_Acm_BulkOut_Hdr() 里被调用（ISR/HISR 上下文）。
+ * 返回 1 表示命令已处理（调用方不再回显），返回 0 表示普通数据（回显）。
+ * 这里只置标志 / 拷贝参数，不做事，避免在中断里做 GPIO / 复位等重操作。
+ * ------------------------------------------------------------------ */
+uint8_t w2_cdc_on_rx(const uint8_t *buf, uint32_t len)
+{
+    if (len < 3u) {
+        return 0u;
+    }
+    /* 比较前缀，忽略大小写。命令长度不一：BROM(4)/RESET(5)/REPORT(6)/
+     * BATT?(5)/STAT?(5)/TIME?(5)/TIME=(5) 取前 4 字符即可区分；但 LOG 只有 3
+     * 字母、RESET 前 4 是 RESE，必须单独处理，否则会被当普通数据回显。 */
+    uint8_t a = (uint8_t)(buf[0] | 0x20u);
+    uint8_t b = (uint8_t)(buf[1] | 0x20u);
+    uint8_t c = (uint8_t)(buf[2] | 0x20u);
+    uint8_t d = (uint8_t)((len >= 4u) ? (buf[3] | 0x20u) : 0u);
+    uint8_t e = (uint8_t)((len >= 5u) ? (buf[4] | 0x20u) : 0u);
+
+    if (a == 'b' && b == 'r' && c == 'o' && d == 'm') { s_cmd_brom  = 1u; return 1u; }
+    /* RESET 是 5 字母：前缀 RESE + 第 5 字符 T */
+    if (a == 'r' && b == 'e' && c == 's' && d == 'e' && e == 't') { s_cmd_reset = 1u; return 1u; }
+    if (a == 'r' && b == 'e' && c == 'p' && d == 'o') { s_cmd_report = 1u; return 1u; }
+    if (a == 'b' && b == 'a' && c == 't' && d == 't') { s_cmd_batt  = 1u; return 1u; }
+    if (a == 's' && b == 't' && c == 'a' && d == 't') { s_cmd_stat  = 1u; return 1u; }
+    /* LOG 是 3 字母：其后须为 \r / \n / 结尾，否则当普通数据回显 */
+    if (a == 'l' && b == 'o' && c == 'g' && (len == 3u || buf[3] == '\r' || buf[3] == '\n')) { s_cmd_log = 1u; return 1u; }
+
+    if (a == 't' && b == 'i' && c == 'm' && d == 'e') {
+        if (len >= 5u && buf[4] == '?') { s_cmd_time_q = 1u; return 1u; }
+        if (len >= 5u && buf[4] == '=') {
+            /* 拷贝 "TIME=" 之后的参数（去结尾 \r \n） */
+            uint32_t i = 5u, n = 0u;
+            while (i < len && n < (sizeof(s_time_arg) - 1u)) {
+                char ch = (char)buf[i++];
+                if (ch == '\r' || ch == '\n' || ch == '\0') { break; }
+                s_time_arg[n++] = ch;
+            }
+            s_time_arg[n] = '\0';
+            s_cmd_time_set = 1u;
+            return 1u;
+        }
+        return 0u;   /* 以 "time" 开头但不是 time?/time=，当普通数据回显 */
+    }
+    return 0u;   /* 普通数据，调用方回显 */
+}
+
+/* ------------------------------------------------------------------
+ * 命令响应发送（主循环上下文）
+ * ------------------------------------------------------------------ */
+static void send_report(void)
+{
+    uint32_t up = w2_hal_millis();
+    char line[64]; uint32_t i = 0;
+    put_str(line, &i, "W2 UP=");
+    put_u32(line, &i, up);
+    put_str(line, &i, "\r\n");
+    line[i] = '\0';
+    w2_cdc_send(line);
+}
+
+static void send_batt(void)
+{
+    int32_t mv = w2_pmu_get_battery_mv();
+    uint8_t pct = w2_pmu_get_battery();
+    uint8_t chg = w2_pmu_is_charging() ? 1u : 0u;
+    char line[64]; uint32_t i = 0;
+    put_str(line, &i, "BATT mV=");
+    put_u32(line, &i, (uint32_t)(mv < 0 ? 0u : (uint32_t)mv));
+    put_str(line, &i, " pct=");
+    put_u32(line, &i, (uint32_t)pct);
+    put_str(line, &i, " chg=");
+    put_u32(line, &i, (uint32_t)chg);
+    put_str(line, &i, "\r\n");
+    line[i] = '\0';
+    w2_cdc_send(line);
+}
+
+static void send_time(void)
+{
+    w2_datetime_t t;
+    char line[40]; uint32_t i = 0;
+    if (!w2_time_get(&t)) {
+        w2_cdc_send("TIME ?\r\n");
         return;
     }
-    hal_usb_stop_dma_channel(g_UsbACM.txpipe->byEP, HAL_USB_EP_DIRECTION_TX);
-    hal_usb_start_dma_channel(g_UsbACM.txpipe->byEP, HAL_USB_EP_DIRECTION_TX,
-                             HAL_USB_EP_TRANSFER_BULK, s_tx, len,
-                             NULL, KAL_TRUE, HAL_USB_DMA1_TYPE);
+    put_str(line, &i, "TIME ");
+    put_u32(line, &i, (uint32_t)t.year);
+    put_str(line, &i, "-"); put_u2(line, &i, t.month);
+    put_str(line, &i, "-"); put_u2(line, &i, t.day);
+    put_str(line, &i, " "); put_u2(line, &i, t.hour);
+    put_str(line, &i, ":"); put_u2(line, &i, t.minute);
+    put_str(line, &i, ":"); put_u2(line, &i, t.second);
+    put_str(line, &i, " W"); put_u32(line, &i, (uint32_t)t.weekday);
+    put_str(line, &i, "\r\n");
+    line[i] = '\0';
+    w2_cdc_send(line);
+}
+
+static void do_time_set(void)
+{
+    w2_datetime_t t;
+    if (parse_time_arg(s_time_arg, &t) && w2_time_set(&t)) {
+        w2_cdc_send("OK\r\n");
+    } else {
+        w2_cdc_send("ERR\r\n");
+    }
+}
+
+static void send_stat(void)
+{
+    char line[96]; uint32_t i = 0;
+    put_str(line, &i, "STAT up=");
+    put_u32(line, &i, w2_hal_millis());
+    put_str(line, &i, " flush=");
+    put_u32(line, &i, w2_stat_flush_ms());
+    put_str(line, &i, " flushmax=");
+    put_u32(line, &i, w2_stat_flush_ms_max());
+    put_str(line, &i, " lvfree=");
+    put_u32(line, &i, w2_stat_lv_free());
+    put_str(line, &i, "\r\n");
+    line[i] = '\0';
+    w2_cdc_send(line);
 }
 
 void w2_usb_cmd_poll(void)
 {
     /* ---- 消费 CDC 数据命令标志 ---- */
-    if (s_cmd_brom) {
-        s_cmd_brom = 0u;
-        w2_enter_brom();
-    }
-    if (s_cmd_reset) {
-        s_cmd_reset = 0u;
-        hal_wdt_software_reset();
-    }
-    if (s_cmd_report) {
-        s_cmd_report = 0u;
-        uint32_t up = w2_hal_millis();
-        char line[64];
-        /* 简单格式化，避免引入 snprintf 依赖 */
-        {
-            uint32_t v = up, i = 0;
-            char tmp[12];
-            int  ti = 0;
-            if (v == 0u) { tmp[ti++] = '0'; }
-            while (v) { tmp[ti++] = (char)('0' + (v % 10u)); v /= 10u; }
-            line[i++] = 'W'; line[i++] = '2'; line[i++] = ' ';
-            line[i++] = 'U'; line[i++] = 'P'; line[i++] = '=';
-            while (ti) { line[i++] = tmp[--ti]; }
-            line[i++] = '\r'; line[i++] = '\n';
-            line[i]   = '\0';
-        }
-        w2_cdc_send(line);
-    }
+    if (s_cmd_brom)     { s_cmd_brom = 0u;     w2_enter_brom(); }
+    if (s_cmd_reset)    { s_cmd_reset = 0u;    hal_wdt_software_reset(); }
+    if (s_cmd_report)   { s_cmd_report = 0u;   send_report(); }
+    if (s_cmd_batt)     { s_cmd_batt = 0u;     send_batt(); }
+    if (s_cmd_time_q)   { s_cmd_time_q = 0u;   send_time(); }
+    if (s_cmd_time_set) { s_cmd_time_set = 0u; do_time_set(); }
+    if (s_cmd_stat)     { s_cmd_stat = 0u;     send_stat(); }
+    if (s_cmd_log)      { s_cmd_log = 0u;
+                         /* 触发一次 printf，验证 _write -> CDC 路径 */
+                         printf("[w2] LOG cmd ok, uptime=%lu ms\r\n",
+                                (unsigned long)w2_hal_millis());
+                         w2_cdc_send("OK\r\n"); }
+
+    /* 把 printf 累加缓冲里积攒的日志发出去 */
+    w2_cdc_flush();
 
     /* ---- DTR 脉冲检测（软复位回应用态）---- */
     {

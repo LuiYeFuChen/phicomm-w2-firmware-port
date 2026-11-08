@@ -18,12 +18,17 @@
 /* 链接脚本（CMSIS 的 flash.ld）里标记的 RAM 末尾符号 */
 extern char _end;
 
+/* printf 日志经 CDC 串口发出：w2_cdc_write() 把数据追加进非缓存累加缓冲，
+ * 由 w2_usb_cmd_poll() 每轮主循环经 USB 批量端点做一次 DMA 发出。USB 未
+ * 就绪时数据留在缓冲里、不会阻塞（见 w2_usb_cmd.c 说明）。 */
+extern void w2_cdc_write(const char *s, int len);
+
 int _write(int fd, const char *buf, int len)
 {
     (void)fd;
-    (void)buf;
-    /* TODO(真机)：接 hal_uart_send_polling() 或 syslog_write() 才能看到输出。
-     * 目前丢弃，好处是没初始化串口时也不会把 CPU 卡在阻塞发送上。 */
+    if (buf && len > 0) {
+        w2_cdc_write(buf, len);
+    }
     return len;
 }
 

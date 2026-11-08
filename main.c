@@ -685,6 +685,28 @@ static void w2_geom_screen(void)
  * 这里**不再**做背光三档循环：那是 bring-up 期验证背光通路的实验，不是产品
  * 行为。背光亮度现在固定在 w2_display_set_brightness(60) 那一处，
  * 要调就改那里。 */
+/* ---- CDC STAT? 查询需要的运行期读数（命令通道模块调用） ---- */
+uint32_t w2_stat_flush_ms(void)     { return g_lv_flush_ms; }
+uint32_t w2_stat_flush_ms_max(void) { return g_lv_flush_ms_max; }
+uint32_t w2_stat_lv_free(void)
+{
+    lv_mem_monitor_t mon;
+    lv_mem_monitor(&mon);
+    return (uint32_t)mon.free_size;
+}
+
+/* ---- 熄屏 / 唤醒（伪睡眠，W2_SLEEP_ENABLE 时启用）----
+ * 无操作超时 -> 背光 0 + 停 LVGL 定时器（面板靠自身刷新保持画面）；
+ * 任意按键 -> 恢复背光 + 重启定时器 + 触发一次重绘。
+ * 真 halt_sleep_manager 深度睡眠风险高，先做这版稳的。 */
+#ifdef W2_SLEEP_ENABLE
+#ifndef W2_SLEEP_TIMEOUT_MS
+#define W2_SLEEP_TIMEOUT_MS 10000u   /* 无操作 10s 后熄屏 */
+#endif
+static uint32_t s_last_act_ms;
+static uint8_t  s_sleeping;
+#endif
+
 static void on_power_key(w2_btn_event_t ev, uint32_t held_ms) __attribute__((unused));
 #ifdef W2_BTN_DIAG
 static volatile uint32_t s_diag_ev;      /* 收到的事件总数 */
@@ -693,6 +715,17 @@ static void on_power_key(w2_btn_event_t ev, uint32_t held_ms)
 {
 #ifdef W2_BTN_DIAG
     s_diag_ev++;
+#endif
+
+#ifdef W2_SLEEP_ENABLE
+    /* 任意按键都算"有活动"；若正处于熄屏态则先唤醒 */
+    s_last_act_ms = w2_hal_millis();
+    if (s_sleeping) {
+        s_sleeping = 0;
+        lv_timer_enable(true);
+        w2_display_set_brightness(W2_LCD_BL_DEFAULT);
+        lv_obj_invalidate(lv_scr_act());   /* 触发一次重绘 */
+    }
 #endif
 
     switch (ev) {
@@ -1102,6 +1135,15 @@ void w2_app_main(void)
     w2_dbg_mark(W2_ST_MAIN_LOOP);
     w2_dbg_done();
 
+    /* 关闭 newlib stdout 缓冲：否则短行 printf 会留在 newlib 内部缓冲里、
+     * 永远不调用 _write，导致 CDC 上看不到任何日志。设为无缓冲后每次 printf
+     * 立即经 _write -> w2_cdc_write -> CDC 发出。 */
+    setvbuf(stdout, NULL, _IONBF, 0);
+
+    /* printf 现在经 CDC 串口输出（见 w2_syscalls.c -> w2_cdc_write），
+     * 开机打一行日志证明这条路径通。 */
+    printf("[w2] firmware up, USB CDC command channel ready\r\n");
+
     /* 5. 主循环 */
     uint32_t last_tick = 0;
     uint32_t lv_last_ms = w2_hal_millis();
@@ -1123,6 +1165,10 @@ void w2_app_main(void)
     uint32_t probe_done = 0;
     uint32_t batt_last_ms = 0u;          /* 0 = 还没采过电量，第一秒就采 */
 
+#ifdef W2_SLEEP_ENABLE
+    s_last_act_ms = w2_hal_millis();
+#endif
+
     for (;;) {
         /* 喂狗放在最前面：hal_wdt_disable() 在这颗芯片上无效（实测万次仍然
          * 15 秒复位），不喂狗就会跑 15 秒后自动重启，永远停在初始化阶段。 */
@@ -1136,6 +1182,15 @@ void w2_app_main(void)
 #endif
 
         uint32_t now = w2_hal_millis();
+
+#ifdef W2_SLEEP_ENABLE
+        /* 无操作超时 -> 熄屏（停 LVGL 定时器，面板靠自身刷新保持画面） */
+        if (!s_sleeping && (uint32_t)(now - s_last_act_ms) >= W2_SLEEP_TIMEOUT_MS) {
+            s_sleeping = 1u;
+            lv_timer_enable(false);
+            w2_display_set_brightness(0);
+        }
+#endif
 
         /* LVGL 的心跳：lv_conf.h 里 LV_TICK_CUSTOM=0，必须由外部推进，
          * 否则所有 lv_timer 都不到期，界面永远不刷新。 */
