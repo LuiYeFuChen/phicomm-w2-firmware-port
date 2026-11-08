@@ -33,6 +33,9 @@ static bool g_inited = false;
 bool w2_yas533_init(void)
 {
     uint8_t v = 0;
+
+    /* 先确认真 ACK：HAL 的读对不存在的器件也返回成功（它不检查 ACK） */
+    if (!w2_i2c_ping(YAS533_I2C_ADDR)) return false;
     if (!w2_i2c_read_reg(YAS533_I2C_ADDR, YAS533_CAL_DATA, &v)) return false;
     g_inited = true;
     return true;

@@ -14,6 +14,9 @@ static uint8_t g_hr = 0;
 bool w2_mt2511_init(void)
 {
     uint8_t id = 0;
+
+    /* 先确认真 ACK：HAL 的读对不存在的器件也返回成功（它不检查 ACK） */
+    if (!w2_i2c_ping(MT2511_I2C_ADDR)) return false;
     if (!w2_i2c_read_reg(MT2511_I2C_ADDR, 0x00, &id)) return false;
     /* 初始化 LED 电流、采样率等（见 SDK） */
     return true;

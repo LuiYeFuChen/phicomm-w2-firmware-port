@@ -1,0 +1,257 @@
+==============================================================================
+跳转表 0x080ACE16  TBH  49 项  命令字 0x01..0x31
+  主 subcmd：X - 1，cmp #48 → 命令字 0x01..0x31
+==============================================================================
+  cmd 0x01 : table=0x0031 -> 0x080ACE7C
+  cmd 0x02 : table=0x007E -> 0x080ACF16
+  cmd 0x03 : table=0x0094 -> 0x080ACF42
+  cmd 0x04 : table=0x009F -> 0x080ACF58
+  cmd 0x05 : table=0x00D9 -> 0x080ACFCC
+  cmd 0x06 : table=0x00F0 -> 0x080ACFFA
+  cmd 0x07 : table=0x05E0 -> 0x080AD9DA
+  cmd 0x08 : table=0x011B -> 0x080AD050
+  cmd 0x09 : table=0x0131 -> 0x080AD07C
+  cmd 0x0A : table=0x05E0 -> 0x080AD9DA
+  cmd 0x0B : table=0x05E0 -> 0x080AD9DA
+  cmd 0x0C : table=0x013F -> 0x080AD098
+  cmd 0x0D : table=0x05E0 -> 0x080AD9DA
+  cmd 0x0E : table=0x05E0 -> 0x080AD9DA
+  cmd 0x0F : table=0x015B -> 0x080AD0D0
+  cmd 0x10 : table=0x0165 -> 0x080AD0E4
+  cmd 0x11 : table=0x05E0 -> 0x080AD9DA
+  cmd 0x12 : table=0x05E0 -> 0x080AD9DA
+  cmd 0x13 : table=0x05E0 -> 0x080AD9DA
+  cmd 0x14 : table=0x05E0 -> 0x080AD9DA
+  cmd 0x15 : table=0x05E0 -> 0x080AD9DA
+  cmd 0x16 : table=0x05E0 -> 0x080AD9DA
+  cmd 0x17 : table=0x05E0 -> 0x080AD9DA
+  cmd 0x18 : table=0x05E0 -> 0x080AD9DA
+  cmd 0x19 : table=0x05E0 -> 0x080AD9DA
+  cmd 0x1A : table=0x05E0 -> 0x080AD9DA
+  cmd 0x1B : table=0x05E0 -> 0x080AD9DA
+  cmd 0x1C : table=0x05E0 -> 0x080AD9DA
+  cmd 0x1D : table=0x05E0 -> 0x080AD9DA
+  cmd 0x1E : table=0x05E0 -> 0x080AD9DA
+  cmd 0x1F : table=0x05E0 -> 0x080AD9DA
+  cmd 0x20 : table=0x0181 -> 0x080AD11C
+  cmd 0x21 : table=0x0198 -> 0x080AD14A
+  cmd 0x22 : table=0x01C6 -> 0x080AD1A6
+  cmd 0x23 : table=0x01FF -> 0x080AD218
+  cmd 0x24 : table=0x0223 -> 0x080AD260
+  cmd 0x25 : table=0x0249 -> 0x080AD2AC
+  cmd 0x26 : table=0x0260 -> 0x080AD2DA
+  cmd 0x27 : table=0x031E -> 0x080AD456
+  cmd 0x28 : table=0x0556 -> 0x080AD8C6
+  cmd 0x29 : table=0x02BB -> 0x080AD390
+  cmd 0x2A : table=0x05E0 -> 0x080AD9DA
+  cmd 0x2B : table=0x05E0 -> 0x080AD9DA
+  cmd 0x2C : table=0x05E0 -> 0x080AD9DA
+  cmd 0x2D : table=0x05E0 -> 0x080AD9DA
+  cmd 0x2E : table=0x05E0 -> 0x080AD9DA
+  cmd 0x2F : table=0x05E0 -> 0x080AD9DA
+  cmd 0x30 : table=0x056F -> 0x080AD8F8
+  cmd 0x31 : table=0x05A7 -> 0x080AD968
+
+  --- cmd 0x01  @0x080ACE7C ---
+       --------------- Time received : 0x%02x, 0x%02x, 0x%02x, 0x%02x, 0x%02x, 0x%02x
+       get rtc time fail
+  --- cmd 0x02  @0x080ACF16 ---
+       (无直接字符串引用)
+  --- cmd 0x03  @0x080ACF42 ---
+       (无直接字符串引用)
+  --- cmd 0x04  @0x080ACF58 ---
+       User Info received : 0x%02x, 0x%02x, 0x%02x, 0x%02x, 0x%02x, 0x%02x, 0x%02x, 0x%02x, 0x%02x, 0x%02x
+  --- cmd 0x05  @0x080ACFCC ---
+       (无直接字符串引用)
+  --- cmd 0x06  @0x080ACFFA ---
+       (无直接字符串引用)
+  --- cmd 0x07  -> default (未实现/忽略) ---
+  --- cmd 0x08  @0x080AD050 ---
+       (无直接字符串引用)
+  --- cmd 0x09  @0x080AD07C ---
+       (无直接字符串引用)
+  --- cmd 0x0A  -> default (未实现/忽略) ---
+  --- cmd 0x0B  -> default (未实现/忽略) ---
+  --- cmd 0x0C  @0x080AD098 ---
+       SUBCMD_FIND_ME
+  --- cmd 0x0D  -> default (未实现/忽略) ---
+  --- cmd 0x0E  -> default (未实现/忽略) ---
+  --- cmd 0x0F  @0x080AD0D0 ---
+       (无直接字符串引用)
+  --- cmd 0x10  @0x080AD0E4 ---
+       Get the switch high speed command.
+  --- cmd 0x11  -> default (未实现/忽略) ---
+  --- cmd 0x12  -> default (未实现/忽略) ---
+  --- cmd 0x13  -> default (未实现/忽略) ---
+  --- cmd 0x14  -> default (未实现/忽略) ---
+  --- cmd 0x15  -> default (未实现/忽略) ---
+  --- cmd 0x16  -> default (未实现/忽略) ---
+  --- cmd 0x17  -> default (未实现/忽略) ---
+  --- cmd 0x18  -> default (未实现/忽略) ---
+  --- cmd 0x19  -> default (未实现/忽略) ---
+  --- cmd 0x1A  -> default (未实现/忽略) ---
+  --- cmd 0x1B  -> default (未实现/忽略) ---
+  --- cmd 0x1C  -> default (未实现/忽略) ---
+  --- cmd 0x1D  -> default (未实现/忽略) ---
+  --- cmd 0x1E  -> default (未实现/忽略) ---
+  --- cmd 0x1F  -> default (未实现/忽略) ---
+  --- cmd 0x20  @0x080AD11C ---
+       (无直接字符串引用)
+  --- cmd 0x21  @0x080AD14A ---
+       Get the weather sync command.
+       subcmd_len=%d
+  --- cmd 0x22  @0x080AD1A6 ---
+       SUBCMD_WIFI_START. send PHI_MSG_TYPE_DOWNLOAD_START
+  --- cmd 0x23  @0x080AD218 ---
+       (无直接字符串引用)
+  --- cmd 0x24  @0x080AD260 ---
+       (无直接字符串引用)
+  --- cmd 0x25  @0x080AD2AC ---
+       (无直接字符串引用)
+  --- cmd 0x26  @0x080AD2DA ---
+       subcmd_len=%d
+       data_ptr[%d] =%#.2x
+  --- cmd 0x27  @0x080AD456 ---
+       MusicDelLen = %u
+       data_ptr[%d] =%#.2x
+       current music[%d] =%#.4x
+       tcharlen =%d
+       get_tchar_len failed
+       MusicDelLen =%d
+  --- cmd 0x28  @0x080AD8C6 ---
+       (无直接字符串引用)
+  --- cmd 0x29  @0x080AD390 ---
+       DELETE PLAN subcmd_len=%d
+       DELETE PLAN data_ptr[%d] =%#.2x
+       subcmd_len=%d, deletePlanNum = %d
+  --- cmd 0x2A  -> default (未实现/忽略) ---
+  --- cmd 0x2B  -> default (未实现/忽略) ---
+  --- cmd 0x2C  -> default (未实现/忽略) ---
+  --- cmd 0x2D  -> default (未实现/忽略) ---
+  --- cmd 0x2E  -> default (未实现/忽略) ---
+  --- cmd 0x2F  -> default (未实现/忽略) ---
+  --- cmd 0x30  @0x080AD8F8 ---
+       (无直接字符串引用)
+  --- cmd 0x31  @0x080AD968 ---
+       SUBCMD_WATCH_SPP_TRANS--len:%u
+
+==============================================================================
+跳转表 0x080ADEB4  TBB  7 项  命令字 0x20..0x26
+  buf[7] - 0x20  → 数据同步类 subcmd
+==============================================================================
+  cmd 0x20 : table=0x04   -> 0x080ADEC0
+  cmd 0x21 : table=0x12   -> 0x080ADEDC
+  cmd 0x22 : table=0x22   -> 0x080ADEFC
+  cmd 0x23 : table=0x30   -> 0x080ADF18
+  cmd 0x24 : table=0x3E   -> 0x080ADF34
+  cmd 0x25 : table=0x4C   -> 0x080ADF50
+  cmd 0x26 : table=0x5A   -> 0x080ADF6C
+
+  --- cmd 0x20  @0x080ADEC0 ---
+       Get Watch W2 total count.
+  --- cmd 0x21  @0x080ADEDC ---
+       Get Watch W2 sports data.
+  --- cmd 0x22  @0x080ADEFC ---
+       Get Watch W2 PLAN sports data.
+  --- cmd 0x23  @0x080ADF18 ---
+       Get Watch W2 HR data.
+  --- cmd 0x24  @0x080ADF34 ---
+       Get Watch W2 SLEEP data.
+  --- cmd 0x25  @0x080ADF50 ---
+       Get Watch W2  STATISTICS data.
+  --- cmd 0x26  @0x080ADF6C ---
+       Get Watch W2  TIME STEP data.
+       ---watch W2 sports data return
+       --->>>bt ack  ack_value: %d, ack_len: %d
+       SUBCMD_SPTDAT_WATCH_ACK  %#.2x
+       Get Watch W2 sport sync , current sport mode = %d, current index = %d
+       sync_file_total_item =%d, sync_file_total_byte =%d
+
+==============================================================================
+跳转表 0x080AE02C  TBH  6 项  命令字 0x21..0x26
+  X - 0x21      → 数据同步子类型
+==============================================================================
+  cmd 0x21 : table=0x0006 -> 0x080AE03C
+  cmd 0x22 : table=0x009C -> 0x080AE168
+  cmd 0x23 : table=0x00A9 -> 0x080AE182
+  cmd 0x24 : table=0x00B6 -> 0x080AE19C
+  cmd 0x25 : table=0x00C3 -> 0x080AE1B6
+  cmd 0x26 : table=0x00D0 -> 0x080AE1D0
+
+  --- cmd 0x21  @0x080AE03C ---
+       Get Watch W2 sport sync , current sport mode = %d, current index = %d
+       sync_file_total_item =%d, sync_file_total_byte =%d
+       finish sport dir update
+       sync_file_total_byte clear
+       this sport file has been synced, order =%u
+       --- sport_dir_file did not exist
+  --- cmd 0x22  @0x080AE168 ---
+       traingingservice result send successfully
+  --- cmd 0x23  @0x080AE182 ---
+       heart rate send successfully
+  --- cmd 0x24  @0x080AE19C ---
+       sleep data send successfully
+  --- cmd 0x25  @0x080AE1B6 ---
+       statistics data send successfully
+  --- cmd 0x26  @0x080AE1D0 ---
+       time step data send successfully
+       ---SUBCMD_SPTDAT_WATCH_ACK error
+       process the sub command: %d
+       [MMI_BT_SUBCMD] SUBCMD_FOTA_GET_PKG_VERSION, return len = %d
+       [MMI_BT_SUBCMD] SUBCMD_FOTA_GET_PKG_VERSION, verStr = %s
+       [MMI_BT_SUBCMD] SUBCMD_FOTA_SET_PKG_VERSION, verStr_len = %d
+
+==============================================================================
+跳转表 0x080AE26E  TBB  5 项  命令字 0x01..0x05
+  buf[5] - 1    → cmdID/数据类型
+==============================================================================
+  cmd 0x01 : table=0x03   -> 0x080AE278
+  cmd 0x02 : table=0x09   -> 0x080AE284
+  cmd 0x03 : table=0x6B   -> 0x080AE348
+  cmd 0x04 : table=0x0E   -> 0x080AE28E
+  cmd 0x05 : table=0x35   -> 0x080AE2DC
+
+  --- cmd 0x01  @0x080AE278 ---
+       (无直接字符串引用)
+  --- cmd 0x02  @0x080AE284 ---
+       (无直接字符串引用)
+  --- cmd 0x03  @0x080AE348 ---
+       [MMI_BT_SUBCMD] SUBCMD_FOTA_SPLIT_INFO, subcmd->subcmd_len[%d] = %d
+       [MMI_BT_SUBCMD] fota_received_split_index = %d
+       process the sub command: %d
+       --------------- EPO location received :%s ,len =%d
+       epo_location
+       location_string_item
+  --- cmd 0x04  @0x080AE28E ---
+       [MMI_BT_SUBCMD] SUBCMD_FOTA_GET_PKG_VERSION, return len = %d
+       [MMI_BT_SUBCMD] SUBCMD_FOTA_GET_PKG_VERSION, verStr = %s
+  --- cmd 0x05  @0x080AE2DC ---
+       [MMI_BT_SUBCMD] SUBCMD_FOTA_SET_PKG_VERSION, verStr_len = %d
+       [MMI_BT_SUBCMD] SUBCMD_FOTA_SET_PKG_VERSION, verStr = %s
+
+==============================================================================
+跳转表 0x080AEFF0  TBH  4 项  命令字 0x02..0x05
+  buf[0] - 2    → FOTA/其它
+==============================================================================
+  cmd 0x02 : table=0x0004 -> 0x080AEFFC
+  cmd 0x03 : table=0x003A -> 0x080AF068
+  cmd 0x04 : table=0x0060 -> 0x080AF0B4
+  cmd 0x05 : table=0x00D9 -> 0x080AF1A6
+
+  --- cmd 0x02  @0x080AEFFC ---
+       [dt] ==> conntection recvd  %d, os_type: %d
+  --- cmd 0x03  @0x080AF068 ---
+       --- please take case, BLE is disconntected, ----
+  --- cmd 0x04  @0x080AF0B4 ---
+       [dt]2dt_send BT_NOTIFY_EVENT_SEND_IND size: %d
+       [dt]2dt_send BT_NOTIFY_EVENT_SEND_IND abnormal              [left_size, dt_unite_size, dt_offset_send_size = (
+       [dt]2dt_send BT_NOTIFY_EVENT_SEND_IND new package
+       [dt]2dt_send continue success but size incomplete  %d  %d
+       [dt]2dt_send g_dataTransferNode.g_dt_data.dt_buffer == NULL!(%p), return!
+       [dt]2dt_send continue completely
+  --- cmd 0x05  @0x080AF1A6 ---
+       dt_port_mutex_take error
+       dt_port_mutex_give error
+       ---->
+       bond_status = %u
+

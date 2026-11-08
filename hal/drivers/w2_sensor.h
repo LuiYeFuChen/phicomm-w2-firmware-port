@@ -19,6 +19,10 @@ typedef struct {
 
 bool w2_bmi160_init(void);
 bool w2_bmi160_read(w2_imu_data_t *out);
+/* 实际应答的 I2C 地址（0x68/0x69，0=没找到）、所在总线、读到的芯片 ID */
+uint8_t w2_bmi160_addr(void);
+uint8_t w2_bmi160_chipid(void);
+uint8_t w2_bmi160_bus(void);
 /* 读步数计数器（由驱动内部 pedometer 累计） */
 uint32_t w2_bmi160_get_steps(void);
 

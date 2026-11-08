@@ -1,0 +1,15 @@
+{
+ "AT+SYSLOG=\"atci_ctp\",0,0": "OK",
+ "AT+SYSLOG=\"hal\",1,1": "OK",
+ "AT+SYSLOG?": "+SYSLOG: (\"atci\",0,1),(\"atci_bt\",0,1),(\"atci_charger\",0,1),(\"atci_ctp\",0,0),(\"atci_keypad\",0,1),(\"atci_reg\",0,1),(\"atcmd\",0,2),(\"BT\",0,1),(\"BTMM\",0,1),(\"BTHCI\",0,1),(\"BTIF\",1,1),(\"BTL2CAP\",0,1),(\"BTRFCOMM\",1,1),(\"BTSPP\",1,1),(\"common\",0,1),(\"GNSS_TAG\",1,1),(\"hal\",1,1),(\"RTC_ATCI\",0,1),(\"sensor\",1,1),(\"DOGP\",1,1),(\"DOGP_CM\",1,1),(\"DOGP_ADP\",1,1),(\"NOTIFY\",0,1),(\"NOTIFY_SRV\",0,1),(\"bmt\",0,3),(\"bmt_demo\",0,1),(\"tgfx\",0,1),(\"phitag\",0,3),(\"nanohub\",0,1),(\"ctp\",0,2) | OK",
+ "AT+ENVDM=0,touchGFX,backlightType": "ERROR",
+ "AT+ENVDM=0,touchGFX,clockStyle": "ERROR",
+ "AT+ENVDM=0,touchGFX,screenTimeoutType": "ERROR",
+ "AT+ENVDM=0,common,backlightType": "ERROR",
+ "AT+ENVDM=0,CONFIG,backlightType": "ERROR",
+ "AT+ENVDM=0,factory_setting,backlightType": "ERROR",
+ "AT+ENVDM=0,factory_setting,barcode_str_config": "ERROR",
+ "AT+ENVDM=0,touchGFX,setPhiClockStyle": "ERROR",
+ "AT+EPENURC=1": "CTP REGION TEST... | OK | OK",
+ "AT+OPENSYSLOG=0": "AT+OPENSYSLOG=0 write nv OK"
+}

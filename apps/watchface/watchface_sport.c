@@ -56,6 +56,8 @@ static void init(void)
     lv_obj_set_style_text_color(lbl_dist, lv_color_hex(0x40C4FF), 0);
 
     refresh();
+
+    lv_scr_load(scr);      /* 同 digital：由表盘自己挂根对象，别用结构体里的 NULL */
 }
 
 static void update(void)

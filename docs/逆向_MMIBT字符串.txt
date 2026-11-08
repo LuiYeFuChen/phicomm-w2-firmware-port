@@ -1,0 +1,103 @@
+0x23f3ce  AT+HOGP
+0x23f3d6  ---get subcmd data payload len :%u
+0x23f3f9  sub command len is zero. payload_cou = %d
+0x23f423  ==>subcmd[%d] = 0x%02x, cmd_len = %d
+0x23f448  ---scmd->subcmd_len[scmd->subcmd_num] %u
+0x23f471  subcmd is overload. [%d]
+0x23f48a  subcmd cou is overload.
+0x23f4a2  ../../../../../project/mt2523_watch/apps/phicomm_W2/src/bt_all/mmi_bt_protocal.c
+0x23f4f3  subcmd
+0x23f4fa  data_item
+0x23f504  data_item->pbuf
+0x23f514  srcdat
+0x23f51b  multi_item_data_ptr
+0x23f52f  item data is too long.
+0x23f546  multi_item_data is overflow.
+0x23f563  subcmd_cmdheader
+0x23f574  total package : %d, 
+0x23f589   total_data_len : %u  
+0x23f5a0  total package : %u  
+0x23f5b5  %s %s 0 %d 
+0x23f5c1  band_sender
+0x23f5cd  band_receiver
+0x23f60c  datx
+0x23f611  [MMI_BT]_mmi_bt_recv_cb data: %s
+0x23f632  [MMI_BT]_mmi_bt_recv_cb  receiver_id:%s
+0x23f65a  [MMI_BT]_mmi_bt_recv_cb  data_len:%u
+0x23f67f  [MMI_BT]_mmi_bt_recv_cb  BAND_SHAKE_CMD
+0x23f6a7  %s %s 0 %d band_shaker
+0x23f6be  chk_pos = %d, data_end_pos: %d
+0x23f6dd  Same sub_cmd curPack %u
+0x23f6f5  Not Same subcmd in mutiple package.
+0x23f74d  send ack to phone
+0x23f787  Sync header error!
+0x23f79a  MMI_BT
+0x23f7ce  generate_and_send_ack!
+0x23f7e5  ack header can not be NULL !
+0x23f802  ack data can not be NULL !
+0x23f81d  Send find me ack to sp.
+0x23f835  data_len: %d, 
+0x23f844  package[%d] :date_len[ %d ], 
+0x23f8b0  process the sub command: %d
+0x23f8cc  bt task left stack size =%d
+0x23f8e8  --------------- Time received : 0x%02x, 0x%02x, 0x%02x, 0x%02x, 0x%02x, 0x%02x
+0x23f94b  User Info received : 0x%02x, 0x%02x, 0x%02x, 0x%02x, 0x%02x, 0x%02x, 0x%02x, 0x%02x, 0x%02x, 0x%02x
+0x23f9af  SUBCMD_FIND_ME
+0x23f9be  Get the switch high speed command.
+0x23f9e1  Get the weather sync command.
+0x23f9ff  SUBCMD_WIFI_START. send PHI_MSG_TYPE_DOWNLOAD_START
+0x23fa33  DELETE PLAN subcmd_len=%d
+0x23fa4d  DELETE PLAN data_ptr[%d] =%#.2x 
+0x23fa6e   subcmd_len=%d, deletePlanNum = %d
+0x23fa91  MusicDelLen = %u 
+0x23faa3  current music[%d] =%#.4x 
+0x23fae1  MusicDelLen =%d
+0x23faf1  MusicDelPtr =%d
+0x23fb01  MusicDel[%d] =%#.4x 
+0x23fb16  Music is playing
+0x23fb27  file is being used 
+0x23fb3b  111 file is unlinked,res=%d
+0x23fb57  2222 failed to unlink ,res=%d
+0x23fb75  Music is not playing
+0x23fb8a  path[%d] =%#.4x 
+0x23fb9b  offset =%d,retValue[%d]=0x%02x
+0x23fbba  no music need to delete
+0x23fbd2  send CommonService_queue PHI_MSG_TYPE_MUSIC_UPDATE
+0x23fc05  SUBCMD_WATCH_SPP_TRANS--len:%u
+0x23fc24  process the sub [band] command: %d
+0x23fc47  band_data
+0x23fc51  Device haven't been bound.
+0x23fc6c  Got bind request from app, user id = %d
+0x23fc94  The user id is valid, save it.
+0x23fcb3  ---------wells-----------charelen = %d --------
+0x23fce3  ---------wells------------data_ptr[%d] = 0x%02x --------
+0x23fd1c  The user id is invalid
+0x23fd33  Device DEBOUND msg
+0x23fd46  subcmd->subcmd_len[cmd_index] = %d
+0x23fd69  login_data from phone.
+0x23fd80  Got login request, user_id = %d, cur id = %d
+0x23fdad  The user id is matched, Login done.
+0x23fdd1  ---------wells------login-----charelen = %d --------
+0x23fe06  ---------wells------login------data_ptr[%d] = 0x%02x --------
+0x23fe44  The user id is NOT matched, Login failed.
+0x23fe6e  This device haven't been bound, login failed.
+0x23fe9c  user id is too long.
+0x23feb1  Get Watch W2 data, data_type: %#.2x
+0x23fed5  Get Watch W2 total count.
+0x23feef  Get Watch W2 sports data.
+0x23ff09  Get Watch W2 PLAN sports data.
+0x23ff28  Get Watch W2 HR data.
+0x23ff3e  Get Watch W2 SLEEP data.
+0x23ff57  Get Watch W2  STATISTICS data.
+0x23ff76  Get Watch W2  TIME STEP data.
+0x23ffe3  SUBCMD_SPTDAT_WATCH_ACK  %#.2x
+0x240002  Get Watch W2 sport sync , current sport mode = %d, current index = %d
+0x240048  sync_file_total_item =%d, sync_file_total_byte =%d
+0x24007b  finish sport dir update
+0x240093  sync_file_total_byte clear
+0x2400ae  this sport file has been synced, order =%u
+0x2400fe  traingingservice result send successfully
+0x240128  heart rate send successfully
+0x240145  sleep data send successfully
+0x240162  statistics data send successfully
+0x240184  time step data send successfully

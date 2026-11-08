@@ -7,55 +7,941 @@
 
 #include "w2_hal.h"
 #include "hal/drivers/w2_sensor.h"
+#include "hal/drivers/w2_dbg.h"
+#include "hal/drivers/w2_lcd.h"
 #include "apps/watchface/w2_watchface.h"
+#include "apps/diag/w2_key_probe.h"
+#include "apps/input/w2_button.h"
+#include "apps/watchface/watchface_digital.h"
 #include "hal/gnss/w2_gnss.h"
 
 #include "lvgl/lvgl.h"
+
+#ifdef W2_USB_LOG
+#include "hal_nvic.h"       /* hal_nvic_init：USB 中断前置条件 */
+#include "usb.h"            /* DEVSTATE_CONFIG / USB_Get_Device_State */
+extern bool usb_init(void);
+extern void usb_hisr(void);
+#endif
+
+#ifdef W2_CLOCK_INIT
+#include "hal_clock.h"
+extern void SystemCoreClockUpdate(void);
+#endif
+
+#ifdef W2_OFFICIAL_BOOT
+/* 官方开机流程补齐：对照
+ * third_party/linkit_sdk/project/mt2523_hdk/apps/headset_ref_design/src/main.c
+ * 的 SystemClock_Config() + prvSetupHardware()。这些函数本就已由 Makefile
+ * 的 SDK_HAL_SRC wildcard 编进固件，此前只是从未被调用。 */
+#include "hal_pmu_wrap_interface.h"      /* pmu_init() */
+#include "hal_flash.h"
+#include "hal_nvic.h"
+#include "hal_display_pwm.h"
+#include "hal_mipi_tx_config_internal.h"
+#include "hal_dvfs.h"                    /* hal_dvfs_init / target_cpu_frequency */
+#include "hal_dcxo.h"                    /* hal_dcxo_init：26M 参考时钟（DSI PHY 依赖）*/
+#include "hal_rtc.h"                     /* hal_rtc_init */
+#include "mt2523.h"                      /* MIPI_TX_CFG_BASE */
+#endif
 
 /* 由 port 层提供：linkit 版在 port/linkit/w2_port_linkit.c，
  * 仿真版在 port/sim/sim_main.c。两者都定义 w2_port_init()，分别完成
  * GNSS（NMEA/UART）与音频（A2DP sink）的接入。 */
 void w2_port_init(void);
 
+/* USB CDC-ACM 日志通道（官方 usb_cdc_demo，无 RTOS 依赖）。
+ * W2_USB_LOG 未定义时整段不编入，便于快速回退。 */
+#ifdef W2_USB_LOG
+extern void usb_boot_init(void);
+#endif
+
 /* LVGL 显示/输入回调（在 port 层绑定） */
 extern void w2_lvgl_disp_init(void);
 extern void w2_lvgl_indev_init(void);
 
 static lv_disp_draw_buf_t g_draw_buf;
-static lv_color_t g_buf[W2_SCREEN_W * 10];   /* 10 行缓冲 */
+/* LVGL 的绘制缓冲：**必须整屏一份、且放在非缓存 RAM**。
+ *
+ * 两个结论都是实机验证出来的：
+ *   1) 放 .bss（链接脚本落在 VRAM 0x10000000，可缓存）时，CPU 写进 cache、
+ *      LCD 的 DMA 读到的是旧内容全 0 → 屏幕只有 ROI 背景色。
+ *      改到 .noncached_zidata（0x0 段）后缓冲才真的能被读到。
+ *   2) 每块 10 行的分块推屏在实机上只出 ROI 背景色，而 320×16 的整条、
+ *      320×320 的整屏都能正确显示 → 分块尺寸/几何有坑，整屏推是安全的。
+ *      所以这里用整屏缓冲 + full_refresh，永远只发整屏一次。 */
+static lv_color_t g_buf[W2_SCREEN_W * W2_SCREEN_H]
+    __attribute__((section(".noncached_zidata"), aligned(32)));
+
+/* LVGL 真正调用 flush 的次数。0 = LVGL 从来没刷新过（时基死了 / 屏幕没被
+ * 标脏），非 0 = LVGL 在刷新，问题在图层送显那一层。 */
+static volatile uint32_t g_lv_flush_cnt;
+
+/* 上一次 flush 实际花了多少毫秒。这是"主循环为什么慢"的直接证据：
+ * disp_drv.full_refresh=1 时每次都是整屏 320x320x2 = 205KB 走 DSI，
+ * 如果这个数字是几百毫秒，主循环的一轮就被它拖住了。 */
+static volatile uint32_t g_lv_flush_ms;
+
+/* 历史最大 flush 耗时。诊断代码清掉之后，这一项是判断"刷新率是不是真的
+ * 上来了"最直接的证据：稳态应该在 20~40ms 量级（整屏 205KB / DSI）。
+ * 由自检报告 word46 落盘（见 W2_BOOT_REPORT）。 */
+static volatile uint32_t g_lv_flush_ms_max;
+
+/* 帧同步状态快照（取 w2_lcd_frame_sync_status()）。
+ *
+ * 为什么在主循环里每秒存一份，而不是只在报告里读：
+ *   报告整段被 #ifdef W2_BOOT_REPORT 包着，默认镜像里不存在；但"同步到底
+ *   生效没有"这个结论**在默认镜像里同样需要**（它就是决定要不要推翻时基
+ *   方案的依据）。所以这里每秒无条件刷新一次，代价一次赋值：默认镜像可用
+ *   调试器直接看这个变量，验证版镜像再把它写进报告 word51。
+ *   取值：0=正常、1=时基死/计数不前进、2=连续超时（见 w2_lcd.h）。
+ *   降级后每 300 帧会自愈重试，所以这个值**会变**，必须持续刷新而不是
+ *   开机快照一次。 */
+static volatile uint8_t g_fsync_status;
+
+/* 帧同步累计降级次数快照（取 w2_lcd_fsync_degrade_count()）。
+ *
+ * 和 g_fsync_status 完全对称，理由也一样：报告的 word52 只在
+ * #ifdef W2_BOOT_REPORT 里被赋值，默认镜像里那唯一的调用点不存在，
+ * 于是 w2_lcd_fsync_degrade_count() 会被 --gc-sections 回收——"默认镜像
+ * 可用调试器直接看"这条规矩就对它不成立了。
+ * 这里每秒无条件存一份：默认镜像看 g_fsync_degrade_cnt，验证版写进 word52。
+ * 判读：0/1 且状态回到 0 = 开机误判已自愈；持续增长 = 链路或时基真不稳。 */
+static volatile uint16_t g_fsync_degrade_cnt;
 
 static void lvgl_flush_cb(lv_disp_drv_t *drv, const lv_area_t *area, lv_color_t *color_p)
 {
+    uint32_t t0 = w2_hal_millis();
+
     (void)drv;
+    g_lv_flush_cnt++;
     w2_display_flush(color_p, area->x1, area->y1,
                      area->x2 - area->x1 + 1, area->y2 - area->y1 + 1);
+    g_lv_flush_ms = (uint32_t)(w2_hal_millis() - t0);
+    if (g_lv_flush_ms > g_lv_flush_ms_max) {
+        g_lv_flush_ms_max = g_lv_flush_ms;
+    }
     lv_disp_flush_ready(drv);
+}
+
+/* ---------------- 开机时间初值 ----------------
+ * RTC 从未被设置过（读到 2000-01-01 00:00:00）时写这套值。
+ * 集中成宏，是为了"要改时间就改这一处"，而不是在逻辑里翻常量。
+ *
+ * 10:10:30 不是随手写的：这是钟表行业拍样品照的经典角度，三根针呈 "V" 字
+ * 张开，能一眼看出指针是否都正确地从中心发出；也不像 12:00:00 那样三针完全
+ * 重叠、看不出问题。
+ *
+ * weekday 按 w2_hal.h 的约定：**0=周日, 1=周一 … 6=周六**。
+ * 2026-11-06 是周五 → 5。 */
+#define W2_BOOT_TIME_YEAR   2026u
+#define W2_BOOT_TIME_MON    11u
+#define W2_BOOT_TIME_DAY    6u
+#define W2_BOOT_TIME_HOUR   10u
+#define W2_BOOT_TIME_MIN    10u
+#define W2_BOOT_TIME_SEC    30u
+#define W2_BOOT_TIME_WEEK   5u
+
+/* 电量采样周期。10 秒：对"看电量"这个用途足够，又能避免和 RTC / 按键
+ * 抢 PMU 寄存器访问（AUXADC 读电压要切通道并等转换）。 */
+#define W2_BATT_PERIOD_MS   10000u
+
+/* ==================================================================
+ * 开机自检报告（Bring-up self test report）
+ *
+ * 目的：在不依赖屏幕的前提下，客观地证明
+ *   ① 设备上跑的是"这一次编译出来的镜像"（构建指纹）
+ *   ② 同一镜像确实被反复启动执行（启动计数自增）
+ *   ③ 各外设模块初始化的真实结果（逐项 pass/fail）
+ *   ④ 执行到了第几步（掉电/复位后仍能看出卡点）
+ *
+ * 通道：写 flash 独立扇区 0x08063000，复位后用 BROM READ32 读回。
+ * 每完成一项就整体重写一次，所以即使后面某项卡死，报告也停在卡死前那一步。
+ * ================================================================== */
+/* 报告放在 3.5MB 处单独一个擦除块：之前放 0x63000，和诊断块 0x61000/0x62000
+ * 落进同一个物理擦除块，后写的诊断块会把报告擦掉（实测踩过）。 */
+#define W2_RPT_OFFSET   0x00380000u    /* 相对 flash 基址的偏移 → 绝对 0x08380000 */
+#define W2_RPT_MAGIC    0x57325250u    /* "W2RP" */
+#define W2_RPT_END      0x454E4421u    /* "END!" */
+#define W2_RPT_WORDS    64u
+
+/* ==================================================================
+ * 【开关】W2_BOOT_REPORT —— 开机自检报告
+ *
+ * 默认**不定义**（在 Makefile 里以注释形式保留开关）。原因：
+ *   1) 它在开机路径上连做 6~7 次 flash 擦写 + 一整轮 0x08..0x77 的
+ *      GPIO 位翻转 I2C 扫描，肉眼可见地把"屏亮起来"推迟好几秒；
+ *   2) 每项一写，等于每次上电都在磨损同一个 flash 扇区；
+ *   3) bring-up 阶段已经结束，这些数现在有屏幕可以直接看。
+ * 需要再做一次客观自检（无屏读回）时，加 -DW2_BOOT_REPORT 即可。
+ * ================================================================== */
+#ifdef W2_BOOT_REPORT
+
+static uint32_t g_rpt[W2_RPT_WORDS];
+
+/* 报告里"晚到"的几项：LVGL 的 flush 耗时、电池首次读数、LVGL 堆快照，
+ * 都要等主循环跑起来之后才有值，所以先存在这里，开机 3 秒后统一补写一次
+ * （见 rpt_update_late）。 */
+static uint32_t s_rpt_flush_ms_max;
+/* 报告定期回写用（见主循环里的 W2_BOOT_REPORT 块）。
+ * 起因：rpt_update_late() 原来只在开机 3 秒调一次，而"按键事件数""表盘切换
+ * 次数"这些量只有用户上手操作之后才会变 —— 3 秒那次读到的永远是 0，
+ * 于是 crc 报告看起来像"按键一次都没到软件"，其实是采样点错了。
+ * 现在改成：按键事件数变化时立即回写，否则每 30 秒保底一次，
+ * 最小间隔 3 秒（擦写 NOR 会让 XIP stall，不能连按连写）。 */
+static uint32_t s_rpt_write_ms;
+static uint32_t s_rpt_pwrkey_ev;
+static int32_t  s_rpt_batt_mv;
+static uint32_t s_rpt_batt_pct;
+static bool     s_rpt_batt_valid;
+
+static uint32_t rpt_build_id(void)
+{
+    const char *s = "W2PORT|" __DATE__ "|" __TIME__;
+    uint32_t h = 2166136261u;                  /* FNV-1a */
+
+    while (*s != '\0') {
+        h ^= (uint32_t)(uint8_t)(*s++);
+        h *= 16777619u;
+    }
+    return h & 0x7FFFFFFFu;                    /* 避开 0/0xFFFFFFFF 便于判读 */
+}
+
+static void rpt_flush(uint32_t step)
+{
+    g_rpt[3]  = step;
+    g_rpt[63] = W2_RPT_END;
+    /* 擦和写之间也喂一次狗：擦除 NOR 期间 CPU 是在 SFI 控制器上等，
+     * 喂不进去；把喂狗点放在两次操作之间能把"连续两个长操作"拆开，
+     * 降低撞上看门狗周期的概率（w2_dbg.h 里记过擦写导致的复位）。
+     * 注意返回值**一律不看**：写不进去只会让报告内容陈旧，绝不能因此
+     * 改变启动流程 —— 报告是旁路，不是前置条件。 */
+    hal_flash_erase(W2_RPT_OFFSET, HAL_FLASH_BLOCK_4K);
+    w2_dbg_feed();
+    hal_flash_write(W2_RPT_OFFSET, (const uint8_t *)g_rpt,
+                    W2_RPT_WORDS * 4u);
+    w2_dbg_feed();
+}
+
+/* I2C 总线扫描：0x08..0x77 逐个探，每条总线各存 4 个 32 位位图。
+ * 这是区分"总线上根本没有器件"和"器件在但我们的驱动写错了"的最快判据；
+ * 三条总线分开存，是为了回答"传感器到底挂在哪条 I2C 上"。 */
+static void rpt_i2c_scan(void)
+{
+    uint32_t bus;
+
+    for (bus = 0; bus < 3u; bus++) {
+        uint32_t bitmap[4];
+        uint32_t cnt;
+        uint32_t i;
+
+        if (bus == 1u) {
+            /* I2C1 在 W2 上没有引出（候选脚全被别的功能占了），跳过，
+             * 免得对着悬空总线发命令把 HAL 的死循环卡住 */
+            for (i = 0; i < 4u; i++) {
+                g_rpt[18u + 4u + i] = 0;
+            }
+            continue;
+        }
+
+        cnt = w2_i2c_bb_scan((uint8_t)bus, bitmap, 4u);
+        for (i = 0; i < 4u; i++) {
+            g_rpt[18u + bus * 4u + i] = bitmap[i];
+        }
+        g_rpt[30] |= (cnt & 0xFFu) << (bus * 8u);   /* 每条总线命中数，8 位一格 */
+    }
+    g_rpt[15] = (uint32_t)w2_i2c_active_bus();      /* 实际选中哪条总线 */
+    g_rpt[14] = g_rpt[30] & 0xFFu;                  /* 兼容旧读法：总线0命中数 */
+}
+
+/* PMU 快照：把 MT6385 的 0x00..0xFF 共 256 个寄存器整批写进 flash，
+ * 用来和原厂固件运行态的快照（docs/atci_官方PMU寄存器.json）逐字节对比。
+ * 电源轨配错是"传感器总线悬空 / 屏幕不亮"最可能的共同根因，必须有个客观对照。 */
+#define W2_PMU_OFFSET   0x00390000u    /* 相对基址偏移 → 绝对 0x08390000 */
+#define W2_PMU_MAGIC    0x554D5057u    /* "WPMU" */
+#define W2_PMU_COUNT    256u
+
+static void rpt_pmu_dump(void)
+{
+    static uint8_t buf[4u + W2_PMU_COUNT];
+    uint32_t i;
+
+    buf[0] = (uint8_t)(W2_PMU_MAGIC & 0xFFu);
+    buf[1] = (uint8_t)((W2_PMU_MAGIC >> 8) & 0xFFu);
+    buf[2] = (uint8_t)((W2_PMU_MAGIC >> 16) & 0xFFu);
+    buf[3] = (uint8_t)((W2_PMU_MAGIC >> 24) & 0xFFu);
+    for (i = 0; i < W2_PMU_COUNT; i++) {
+        buf[4u + i] = (uint8_t)pmu_get_register_value((unsigned short int)i, 0xFF, 0);
+    }
+
+    hal_flash_erase(W2_PMU_OFFSET, HAL_FLASH_BLOCK_4K);
+    hal_flash_write(W2_PMU_OFFSET, buf, sizeof(buf));
+}
+
+static void w2_report_run(void)
+{
+    uint32_t prev[2] = { 0xFFFFFFFFu, 0xFFFFFFFFu };
+    uint32_t i;
+
+    for (i = 0; i < W2_RPT_WORDS; i++) {
+        g_rpt[i] = 0;
+    }
+
+    /* 先读上一次的报告头（必须在擦除之前）：word0=魔数, word1=启动计数 */
+    hal_flash_read(W2_RPT_OFFSET, (uint8_t *)prev, sizeof(prev));
+
+    g_rpt[0] = W2_RPT_MAGIC;
+    g_rpt[1] = (prev[0] != W2_RPT_MAGIC || prev[1] == 0u ||
+                prev[1] == 0xFFFFFFFFu) ? 1u : (prev[1] + 1u);
+    g_rpt[2] = rpt_build_id();
+    g_rpt[4] = (uint32_t)SystemCoreClock;
+    g_rpt[16] = w2_gpio_applied_count();       /* 引脚表套用了多少个脚（期望 49） */
+    g_rpt[17] = w2_i2c_live_bus_mask();        /* 哪些 I2C 控制器 init 成功 */
+    g_rpt[31] = w2_i2c_up_bus_mask();          /* 哪些总线的 SCL/SDA 自检为空闲高 */
+    g_rpt[34] = w2_i2c_idle_levels(0u);        /* I2C0 空闲电平 bit1=SCL bit0=SDA */
+    g_rpt[35] = w2_i2c_idle_levels(2u);        /* I2C2 同上 */
+    /* 判别实验：同一条线在 "无上下拉 / 内部上拉(1,0,1) / 内部下拉(1,1,1)" 下的电平。
+     * 无上下拉就是高 → 外部上拉正常；只有内部上拉才变高 → 外部上拉那路电源没开；
+     * 三种都拉不高 → 有器件把线按住，需要总线恢复（打 9 个时钟）。 */
+    g_rpt[36] = w2_i2c_line_test(0u, 1u, 0u, 1u);   /* I2C0 + 内部上拉 */
+    g_rpt[37] = w2_i2c_line_test(2u, 1u, 0u, 1u);   /* I2C2 + 内部上拉 */
+    g_rpt[38] = w2_i2c_line_test(0u, 1u, 1u, 1u);   /* I2C0 + 内部下拉 */
+    g_rpt[39] = w2_i2c_line_test(2u, 1u, 1u, 1u);   /* I2C2 + 内部下拉 */
+    g_rpt[40] = w2_gpio_loopback_test(46u);    /* 回环自检：读引脚这条链路可信吗 */
+    g_rpt[41] = w2_gpio_loopback_test(45u);
+    g_rpt[42] = w2_gpio_loopback_test(24u);    /* 24 是输入脚，换个方向再验一次 */
+    /* 显示链路的硬证据：如果 DSI 包大小寄存器仍然是 0，说明 apply_setting()
+     * 根本没走到写 PSCON 那一步（格式码不被识别），长包必然发不完。 */
+    g_rpt[43] = w2_lcd_pscon();                /* bit0..13=DSI_PS_WC, bit15..16=PS_SEL */
+    g_rpt[44] = w2_lcd_roicon();               /* bit5..3=输出格式码, bit31=EN0 */
+    g_rpt[45] = (uint32_t)w2_lcd_apply_rc();   /* 0=OK，其它=格式被 default 挡掉 */
+    rpt_flush(1u);                             /* 走到这里 = 主流程已启动 */
+
+    rpt_i2c_scan();                            rpt_flush(2u);
+
+    g_rpt[5]  = w2_bmi160_init() ? 1u : 0u;
+    g_rpt[32] = ((uint32_t)w2_bmi160_addr() << 8) | (uint32_t)w2_bmi160_chipid();
+    g_rpt[33] = (uint32_t)w2_bmi160_bus();
+    rpt_flush(3u);
+    g_rpt[6]  = w2_yas533_init() ? 1u : 0u;    rpt_flush(4u);
+    g_rpt[7]  = w2_mt2511_init() ? 1u : 0u;    rpt_flush(5u);
+
+    /* flash 自检：写已知图样再读回比对（读的就是刚写进去的报告本身） */
+    {
+        uint32_t rb[2] = { 0, 0 };
+        hal_flash_read(W2_RPT_OFFSET, (uint8_t *)rb, sizeof(rb));
+        g_rpt[8] = (rb[0] == W2_RPT_MAGIC && rb[1] == g_rpt[1]) ? 1u : 0u;
+    }
+    g_rpt[9] = 1u;                             /* 自检流程完整跑完 */
+    rpt_flush(6u);
+
+    rpt_pmu_dump();                            /* 最后再存一份 PMU 快照 */
+}
+
+/* 开机报告里有几项必须等"跑起来"才有值：
+ *   word46 = LVGL 单次 flush 的历史最大耗时（ms）
+ *            → 判断"刷新率是不是真的上来了"的唯一硬指标；
+ *   word47 = 电池电压首次读数（mV）
+ *   word48 = 对应百分比（**0xFFFFFFFF = 未知**，不要按 0% 读）
+ *            → 判断"电量到底读没读对"，比看百分比更可靠（分段表可能错，
+ *              mV 不会）；
+ *   word49 = LVGL 空闲堆（字节）  word50 = 表盘切换次数
+ *   word51 = 帧同步状态：0=正常、1=时基死/计数不前进、2=连续超时后降级
+ *            （见 w2_lcd.h 的 W2_LCD_FSYNC_*；非 0 表示 flush 结尾那次
+ *              FRAME_DONE 等待已被永久关闭）
+ * 这几项在主循环里才拿到，所以开机 3 秒时补写一次。写 flash 会 stall CPU，
+ * 所以全程只做**一次**，并且前后都喂狗。 */
+static void rpt_update_late(uint32_t step)
+{
+    /* 前置条件：开机那轮报告必须真的写进去过（word8 是"写已知图样再读回
+     * 比对"的自检结果）。若那时就读不回来，说明这个 flash 扇区不可用
+     * （擦写失败/XIP stall），此时**再擦一次只会把启动流程暴露在同一个
+     * 风险里，收益是 0** —— 直接放弃，报告停在开机那一版。
+     * 这是运行期唯一一次 flash 擦写，必须"能不做就不做"。 */
+    if (g_rpt[8] != 1u) {
+        return;
+    }
+    g_rpt[46] = s_rpt_flush_ms_max;
+    g_rpt[47] = (uint32_t)s_rpt_batt_mv;
+    g_rpt[48] = s_rpt_batt_valid ? s_rpt_batt_pct : 0xFFFFFFFFu;
+    /* word49/50：LVGL 堆快照 + 切换次数。
+     * 反复切换表盘后再上电看这两个值 —— free 应该稳定回到同一量级，
+     * 持续下降就是 64KB 堆泄漏（表盘 deinit 漏删对象）。 */
+    g_rpt[49] = w2_watchface_heap_free();
+    g_rpt[50] = w2_watchface_switch_count();
+    g_rpt[51] = (uint32_t)g_fsync_status;
+    /* word52：累计降级次数。判读：
+     *   0     = 一次都没降级过（同步一直好）；
+     *   1~2   = 开机早期面板未稳，已自愈（状态位应回到 0），不用管；
+     *   持续涨 = 链路/时基真的不稳，要按 word51 的原因处理。
+     * 读的是主循环每秒刷新的快照，与 word51 保持同一种处理方式
+     * （这样默认镜像和验证版看到的是同一份数据）。 */
+    g_rpt[52] = (uint32_t)g_fsync_degrade_cnt;
+    /* word53：电源键中断事件累计数。
+     *   0 = PMU PWRKEY 中断通路完全没起来（按键永远无效）；
+     *  >0 = 中断在跑，按键事件确实进到了软件，问题只可能在去抖或分发层。
+     * 这一条是区分"硬件没给事件"和"软件没处理"的唯一客观依据。 */
+    g_rpt[53] = w2_pwrkey_event_count();
+    /* word54：当前表盘 id（0=指针 1=数字 2=运动）。
+     * 这是"按键到底有没有生效"最直接的证据：用户短按后这个值应变化；
+     * 如果一直是 0，说明 on_power_key() 根本没被调用。
+     * 原本这里放 SystemCoreClock，实测读回恒 0（该变量没被
+     * SystemCoreClockUpdate 更新过），没有诊断价值，换掉。 */
+    g_rpt[54] = (uint32_t)w2_watchface_current();
+    w2_dbg_feed();
+    rpt_flush(step);
+    w2_dbg_feed();
+}
+
+#endif /* W2_BOOT_REPORT */
+
+/* ---------------- 校准图 ----------------
+ * 表盘已经能画出来了（实机看到 GPS / 20:08），但颜色和几何还需要核对。
+ * 这张图一次回答四件事：
+ *   1) 8 条标准彩条顺序对不对 → 判定 R/B 是否互换、565 通道顺序
+ *   2) 四角白块在不在正确角落 → 判定是否镜像 / 旋转 180°
+ *   3) 中心十字在不在正中   → 判定 ROI 偏移与行/列是否填反
+ *   4) 白条白不白           → 判定亮度/对比度（背光拉到最大）
+ * 彩条从左到右：白 黄 青 绿 品红 红 蓝 黑（各 40px 宽）
+ */
+/* 标定/几何屏只在对应宏打开时被调用，平时保留代码但标成 unused，
+ * 免得每次换功能都冒两条 -Wunused-function。 */
+static void w2_calib_screen(void) __attribute__((unused));
+static void w2_calib_screen(void)
+{
+    lv_obj_t *s = lv_obj_create(NULL);
+    lv_obj_t *o;
+    int i;
+
+    lv_obj_set_style_bg_color(s, lv_color_black(), 0);
+    lv_obj_set_style_bg_opa(s, LV_OPA_COVER, 0);
+
+    /* ---- 同心圆：320 屏幕中心在 (160,160)，半径 150 / 120 / 80 ----
+     * 最外圈刚好内切 320×320。它完整可见 ⇒ 有效显示直径 ≥300；
+     * 被削掉 ⇒ 有效直径更小，后续所有界面都要按更小的安全区排版。 */
+    static const int16_t ring_d[3] = { 300, 240, 160 };
+    for (i = 0; i < 3; i++) {
+        o = lv_obj_create(s);
+        lv_obj_remove_style_all(o);
+        lv_obj_set_size(o, ring_d[i], ring_d[i]);
+        lv_obj_set_pos(o, (320 - ring_d[i]) / 2, (320 - ring_d[i]) / 2);
+        lv_obj_set_style_radius(o, LV_RADIUS_CIRCLE, 0);
+        lv_obj_set_style_border_width(o, 2, 0);
+        lv_obj_set_style_border_color(o, lv_color_white(), 0);
+        lv_obj_set_style_bg_opa(o, LV_OPA_TRANSP, 0);
+    }
+
+    /* ---- 十字：贯穿整个 320×320，用来判断圆心是否居中、有无偏移 ---- */
+    o = lv_obj_create(s);
+    lv_obj_remove_style_all(o);
+    lv_obj_set_pos(o, 0, 159);
+    lv_obj_set_size(o, 320, 2);
+    lv_obj_set_style_bg_color(o, lv_color_hex(0x808080), 0);
+    lv_obj_set_style_bg_opa(o, LV_OPA_COVER, 0);
+
+    o = lv_obj_create(s);
+    lv_obj_remove_style_all(o);
+    lv_obj_set_pos(o, 159, 0);
+    lv_obj_set_size(o, 2, 320);
+    lv_obj_set_style_bg_color(o, lv_color_hex(0x808080), 0);
+    lv_obj_set_style_bg_opa(o, LV_OPA_COVER, 0);
+
+    /* ---- 四个正方向刻度（半径 145 处，长 20px）：判断圆边上是否被裁 ---- */
+    static const int16_t tick[4][2] = {
+        {152, 15}, {152, 285}, {15, 152}, {285, 152}   /* 上 下 左 右 */
+    };
+    for (i = 0; i < 4; i++) {
+        o = lv_obj_create(s);
+        lv_obj_remove_style_all(o);
+        if (i < 2) {
+            lv_obj_set_size(o, 16, 20);
+        } else {
+            lv_obj_set_size(o, 20, 16);
+        }
+        lv_obj_set_pos(o, tick[i][0], tick[i][1]);
+        lv_obj_set_style_bg_color(o, lv_color_hex(0x00FF00), 0);
+        lv_obj_set_style_bg_opa(o, LV_OPA_COVER, 0);
+    }
+
+    /* ---- 四个对角刻度（45°，半径为 145 时偏移约 103）：测对角方向 ---- */
+    static const int16_t diag[4][2] = {
+        {57, 57}, {239, 57}, {57, 239}, {239, 239}
+    };
+    for (i = 0; i < 4; i++) {
+        o = lv_obj_create(s);
+        lv_obj_remove_style_all(o);
+        lv_obj_set_size(o, 12, 12);
+        lv_obj_set_pos(o, diag[i][0], diag[i][1]);
+        lv_obj_set_style_bg_color(o, lv_color_hex(0xFF8000), 0);
+        lv_obj_set_style_bg_opa(o, LV_OPA_COVER, 0);
+    }
+
+    /* ---- 中心点 + 四色小块（顺便核对颜色通道）---- */
+    o = lv_obj_create(s);
+    lv_obj_remove_style_all(o);
+    lv_obj_set_pos(o, 154, 154);
+    lv_obj_set_size(o, 12, 12);
+    lv_obj_set_style_bg_color(o, lv_color_white(), 0);
+    lv_obj_set_style_bg_opa(o, LV_OPA_COVER, 0);
+    lv_obj_set_style_radius(o, LV_RADIUS_CIRCLE, 0);
+
+    static const uint32_t quad[4] = { 0xFF0000u, 0x00FF00u, 0x0000FFu, 0xFFFFFFu };
+    for (i = 0; i < 4; i++) {
+        o = lv_obj_create(s);
+        lv_obj_remove_style_all(o);
+        lv_obj_set_size(o, 40, 40);
+        lv_obj_set_pos(o, 160 - 120 + (i % 2) * 200, 160 - 60 + (i / 2) * 90);
+        lv_obj_set_style_bg_color(o, lv_color_hex(quad[i]), 0);
+        lv_obj_set_style_bg_opa(o, LV_OPA_COVER, 0);
+    }
+
+    /* ---- 文字：位置覆盖上下左右，判断是否被圆边裁掉 ---- */
+    static const char *txt[4] = { "TOP", "BOTTOM", "W2", "320" };
+    static const int16_t tpos[4][2] = { {140, 22}, {130, 282}, {150, 148}, {150, 170} };
+    for (i = 0; i < 4; i++) {
+        o = lv_label_create(s);
+        lv_label_set_text(o, txt[i]);
+        lv_obj_set_style_text_color(o, lv_color_white(), 0);
+        lv_obj_set_pos(o, tpos[i][0], tpos[i][1]);
+    }
+
+    lv_scr_load(s);
+}
+
+/* ---------------- 自绘标定图（不经过 LVGL） ----------------
+ * 第三版：同心圆环。之所以用圆环而不是横条色带，是因为圆环**左右上下对称**，
+ * 就算画面整体上下翻转、或者不知道哪边是第 0 行，也能判读：
+ *
+ *   - 只看"哪一圈刚好贴住表盘玻璃的边缘" → 直接量出可见半径（单位：像素）
+ *   - 圆环的圆心是不是落在玻璃中心 → 判断有没有整体偏移
+ *   - 四条边框线哪条看不见 → 那一边被切了
+ *   - 顶部白条 / 底部红条 → 判断画面有没有上下翻转（白在上=正常）
+ *
+ * 背景全黑 + 粗线，是为了手机翻拍时能看清（细线在黑底上拍不出来）。
+ */
+static void geom_px(int x, int y, uint16_t c)
+{
+    if (x < 0 || y < 0 || x >= W2_SCREEN_W || y >= W2_SCREEN_H) {
+        return;
+    }
+    g_buf[(uint32_t)y * W2_SCREEN_W + (uint32_t)x].full = c;
+}
+
+static void geom_rect(int x, int y, int w, int h, uint16_t c)
+{
+    int i, j;
+
+    for (j = y; j < y + h; j++) {
+        for (i = x; i < x + w; i++) {
+            geom_px(i, j, c);
+        }
+    }
+}
+
+/* 画一圈圆环（粗 th 像素）。逐行算半弦长，比中点画圆更不容易漏点。 */
+static void geom_ring(int cx, int cy, int r, int th, uint16_t c)
+{
+    int dy, dx, lim;
+
+    for (dy = -r; dy <= r; dy++) {
+        lim = r * r - dy * dy;
+        dx = 0;
+        while ((dx + 1) * (dx + 1) <= lim) {
+            dx++;
+        }
+        geom_rect(cx - dx, cy + dy, th, 1, c);
+        geom_rect(cx + dx - th + 1, cy + dy, th, 1, c);
+    }
+}
+
+/* 可见区模型（2026-11-06 由照片反推，误差 ±3px）
+ *
+ *   照片里三块已知标记给了两个方向的换算比例（约 3.03 / 3.09 像素/设备像素）：
+ *     · 顶部白框行 0..3 —— **看得见**  → 第 0 行没被遮
+ *     · 底部红条 280..314 —— 只看到 280..294 就被钢圈切掉
+ *     · 中间 7 根白条（y 120..200）上下边完全吻合
+ *   由此得到：可见区是一个**半径约 147、圆心 (160,147)** 的圆
+ *   （圆心比面板几何中心高 13 像素，所以底部那 26 行永远看不到）。
+ *
+ * 这一版就画这个圆：如果照片里我们画的圆和钢圈边缘严丝合缝，
+ * 模型就成立，以后 UI 只要画在半径 140 以内即可。
+ * 同时画 4 个纯色块（红/绿/蓝/白），用来确认颜色通道顺序。 */
+#define W2_AP_CX   160
+#define W2_AP_CY   147
+#define W2_AP_R    147
+
+static void w2_geom_screen(void) __attribute__((unused));
+static void w2_geom_screen(void)
+{
+    /* 四个色块：红 绿 蓝 白 */
+    geom_rect(40, 96, 40, 40, 0xF800u);
+    geom_rect(88, 96, 40, 40, 0x07E0u);
+    geom_rect(136, 96, 40, 40, 0x001Fu);
+    geom_rect(184, 96, 40, 40, 0xFFFFu);
+
+    /* 可见圆边界：白 3px */
+    geom_ring(W2_AP_CX, W2_AP_CY, W2_AP_R, 3, 0xFFFFu);
+
+    /* 圆心十字，臂长 20、粗 3 */
+    geom_rect(W2_AP_CX - 20, W2_AP_CY - 1, 41, 3, 0xFFFFu);
+    geom_rect(W2_AP_CX - 1, W2_AP_CY - 20, 3, 41, 0xFFFFu);
+
+    /* 四向刻度：在 r=140 处点四小段，围出"安全区" */
+    geom_rect(W2_AP_CX - 2, W2_AP_CY - 140, 5, 12, 0xFFFFu);
+    geom_rect(W2_AP_CX - 2, W2_AP_CY + 129, 5, 12, 0xFFFFu);
+    geom_rect(W2_AP_CX - 140, W2_AP_CY - 2, 12, 5, 0xFFFFu);
+    geom_rect(W2_AP_CX + 129, W2_AP_CY - 2, 12, 5, 0xFFFFu);
+
+    w2_display_flush(g_buf, 0, 0, W2_SCREEN_W, W2_SCREEN_H);
+}
+
+
+/* ---------------- 电源键动作 ----------------
+ * 键的来源：PMU 硬件电源键（见 w2_key_power_pressed 的注释），
+ * 经 apps/input/w2_button.c 去抖后变成 PRESS / SHORT / LONG 事件。
+ *
+ *   短按 → 切下一张表盘
+ *   长按 → 关机（进 PMU power-off）
+ *
+ * 这里**不再**做背光三档循环：那是 bring-up 期验证背光通路的实验，不是产品
+ * 行为。背光亮度现在固定在 w2_display_set_brightness(60) 那一处，
+ * 要调就改那里。 */
+static void on_power_key(w2_btn_event_t ev, uint32_t held_ms) __attribute__((unused));
+#ifdef W2_BTN_DIAG
+static volatile uint32_t s_diag_ev;      /* 收到的事件总数 */
+#endif
+static void on_power_key(w2_btn_event_t ev, uint32_t held_ms)
+{
+#ifdef W2_BTN_DIAG
+    s_diag_ev++;
+#endif
+
+    switch (ev) {
+    case W2_BTN_SHORT:
+        (void)held_ms;
+        /* 切下一张表盘。
+         *
+         * 【原来这里是 w2_digital_face_next()，一直是坏的】
+         * 那个函数操作的是 watchface_digital.c 里的**文件内静态** scr，而开机
+         * 默认加载的是指针表盘，数字表盘的 init() 从未被调用 → scr 恒为 NULL
+         * → 函数第一句 `if (scr == NULL) return;` 直接返回。
+         * 现象就是"短按完全没反应"。
+         * 现在改走表盘框架的统一入口 w2_watchface_next()，任何表盘都能切。 */
+        w2_watchface_next();
+        break;
+
+    case W2_BTN_LONG:
+        (void)held_ms;
+        /* 长按关机。
+         *
+         * 【此路径需真机确认】PMU 对电源键长按本身有硬件行为 —— 可能直接切断
+         * 电源，也可能把按键事件吞掉、根本不给软件。软件这一层能做的只是
+         * "收到长按事件就主动进 power-off"。真机上要区分三种情况：
+         *   ① 屏立刻灭、无闪动      → 硬件自己动作了，本函数没被调用；
+         *   ② 屏先闪一下（背光/画面变化）再灭 → 走到了这里；
+         *   ③ 完全没反应            → 事件没到，需要查 PMU keypad 长按配置。
+         * 另外 hal_sleep_manager_init() 在 w2_pmu_init() 里已经补上（此前全工程
+         * 从未调用过），没有它 enter_power_off_mode() 内部状态是未定义的。 */
+        w2_power_off();
+        break;
+
+    default:
+        break;
+    }
+}
+
+/* ---------------- 按键链诊断叠加层 ----------------
+ * "按了没反应"有三种完全不同的原因，肉眼看屏幕是分不出来的：
+ *
+ *   A. 读不到键       —— PMU 寄存器在正式固件里没被拉起来，raw 恒 1
+ *   B. 读到了但没事件 —— 采样点被主循环速度吃掉（一轮若 300ms，
+ *                        一次 100ms 的短按可能整段落在两次采样之间）
+ *   C. 有事件但没效果 —— 换表盘 / 调背光 的下游失败
+ *
+ * 所以在屏幕左下角叠三行小字，全部是**原始计数**，不做任何时间推算
+ * （时基一旦停摆，任何按毫秒换算出来的数都会骗人）：
+ *
+ *   T1234 L56   ← 毫秒时基的低 4 位 / 主循环轮次
+ *   P48 X2 E0   ← poll 采样次数 / 见到的电平变化次数 / 收到的按键事件数
+ *   K1U F320ms  ← PMU 原始电平(1=松开) + 稳定态(U/D) / 上次整屏送显耗时
+ *
+ * 判读：
+ *   按住键时 T 涨得慢（比如 2 秒才涨 300）→ 时基有问题
+ *   L 涨得慢、F 很大                     → 主循环被整屏送显拖住，这是根因
+ *   X 涨而 E 不涨                        → 采样到了，状态机没认账
+ *   X、E 都涨但屏不换                    → 下游（换表盘/背光）失败
+ * 诊断完成后把 Makefile 里的 -DW2_BTN_DIAG 去掉即可。 */
+#ifdef W2_BTN_DIAG
+static lv_obj_t *s_diag_lbl;
+
+static void diag_create(void)
+{
+    s_diag_lbl = lv_label_create(lv_layer_top());
+    lv_obj_set_style_text_font(s_diag_lbl, &lv_font_montserrat_14, 0);
+    lv_obj_set_style_text_color(s_diag_lbl, lv_color_hex(0x00E5A0), 0);
+    lv_obj_set_style_text_align(s_diag_lbl, LV_TEXT_ALIGN_CENTER, 0);
+    lv_label_set_text(s_diag_lbl, "T0000 L0\nP0 X0 E0\nK1U F--ms");
+    lv_obj_align(s_diag_lbl, LV_ALIGN_BOTTOM_MID, 0, -74);
+}
+
+static void diag_update(uint32_t now)
+{
+    static uint32_t loop_cnt;
+    static uint32_t last_tag;
+    char     b[64];
+    uint32_t tag;
+
+    loop_cnt++;
+
+    /* 节流用**轮次**而不是毫秒：时基一旦停摆，按毫秒节流的文本就永远不更新，
+     * 会把"时基死了"和"代码没跑"混成同一个现象。
+     * 但按键状态/事件数一变就立刻刷新，否则按住 2 秒也看不到反馈。 */
+    tag = ((uint32_t)w2_btn_last_raw() << 24) ^ (s_diag_ev & 0xFFFFu);
+    if (tag == last_tag && (loop_cnt & 3u) != 0u) {
+        return;
+    }
+    last_tag = tag;
+
+    snprintf(b, sizeof(b), "T%lu L%lu\nP%lu X%lu E%lu\nK%u%c F%lums",
+             (unsigned long)(now % 10000u),
+             (unsigned long)loop_cnt,
+             (unsigned long)w2_btn_poll_count(),
+             (unsigned long)w2_btn_change_count(),
+             (unsigned long)s_diag_ev,
+             (unsigned)w2_btn_last_raw(),
+             w2_btn_is_down() ? 'D' : 'U',
+             (unsigned long)g_lv_flush_ms);
+    lv_label_set_text(s_diag_lbl, b);
+}
+#endif
+
+/* ---------------- RTC 开机同步 ----------------
+ * 只在这里读一次**完整** RTC（年月日时分秒星期），并判定是否需要写初值。
+ * 之后主循环每秒只读时分秒。
+ *
+ * 为什么改：原实现把"读完整时间 + 判初值 + 可能写 RTC"整套动作放在
+ * **每秒一次的循环里**。除了白耗时间，还有一个隐患 —— RTC 某一秒读失败时
+ * （hal_rtc_get_time 偶发返回非 OK）会走不到写初值的分支，下一轮又重来；
+ * 更糟的是如果初值判定条件在临界状态下反复成立，就会每秒擦写一次 RTC。
+ *
+ * 返回值 true 表示 dt 里是可用的时间。 */
+static w2_datetime_t g_boot_dt;
+static bool          g_boot_dt_ok;
+
+static bool rtc_boot_sync(w2_datetime_t *dt)
+{
+    if (dt == NULL) {
+        return false;
+    }
+    if (!w2_time_get(dt)) {
+        return false;                        /* RTC 不可用：保留原值，不写 */
+    }
+
+    /* "没设置过"的判据：年份停在 BASE_YEAR(2000) 且时分秒全 0。
+     * 不要求年月日都是 1，是因为有些芯片上电后是 2000-01-01 00:00:00，
+     * 有些年月日是 0，只要年份 <= 2000 且时间全 0 就一定是未初始化。 */
+    if (dt->year <= 2000u && dt->hour == 0u &&
+        dt->minute == 0u && dt->second == 0u) {
+        w2_datetime_t init;
+
+        init.year    = W2_BOOT_TIME_YEAR;
+        init.month   = W2_BOOT_TIME_MON;
+        init.day     = W2_BOOT_TIME_DAY;
+        init.hour    = W2_BOOT_TIME_HOUR;
+        init.minute  = W2_BOOT_TIME_MIN;
+        init.second  = W2_BOOT_TIME_SEC;
+        init.weekday = W2_BOOT_TIME_WEEK;
+
+        if (w2_time_set(&init)) {
+            *dt = init;                      /* 写成功就按初值显示 */
+        }
+    }
+    return true;
 }
 
 /* 应用主流程：真机由 linkit_sdk 启动代码调用，仿真由 port/sim/sim_main.c
  * 的 main() 调用，因此不能是 static。 */
 void w2_app_main(void)
 {
-    /* 0. 时间基准必须最先就绪：后面所有初始化都要靠它做延时 */
+#ifdef W2_CLOCK_INIT
+    /* 官方 usb_cdc_demo 的 main() 第一句就是 SystemClock_Config() =
+     * hal_clock_init()。SDK 里 DSI PLL、LCD 串行时钟、TE 帧时序的计算都基于
+     * SystemCoreClock；不配 PLL 的话主频停在复位默认值，DSI 波形频率就是错的。
+     * 本工程此前从未调用过它 —— 这是与官方启动流程最基础的一处差异。 */
+    hal_clock_init();
+    SystemCoreClockUpdate();
+#endif
+
+    /* 0. 最先立日志 + 开看门狗。之后任何一步卡死，8 秒后芯片复位，
+     *    BROM 重新出现，那时读 RAM 进度槽就知道停在哪一阶段（见 w2_dbg.h）。 */
+    w2_dbg_init();
+    w2_dbg_mark(W2_ST_DBG_INIT);
+
+#ifdef W2_OFFICIAL_BOOT
+    /* ==== 官方开机流程补齐（结构性对齐，不是单点猜测）====
+     *
+     * 逆向原厂 4MB dump + 对照官方 SDK 源码得到两条事实：
+     *
+     * ① bootloader（0x0800BDxx 日志区）已完成 PLL / EMI / PSRAM / PMIC /
+     *    NOR flash / WDT 初始化，然后直接 Jump to 0x08010000。app 入口
+     *    Reset_Handler 与我们同构，SystemInit(FPU/VTOR/fault) 也都调了。
+     *
+     * ② 但官方 app 的 main() 还有一整层板级初始化：
+     *      SystemClock_Config(): hal_clock_init(); pmu_init(); hal_dvfs_init();
+     *      prvSetupHardware():    cache_init(); mpu_init(); hal_flash_init();
+     *                            hal_nvic_init(); hal_rtc_init(); hal_dcxo_init();
+     *                            mipi_power_init();
+     *      hal_sleep_manager_init(); nvdm_init(); ...
+     *    原厂 dump 里 "use internal pmic"(0x081F50CC) / "PMU Version : E1/E2"
+     *    / DVFS 日志证明这一层确实链接并执行过。而我们的固件九步一步未做，
+     *    w2_pmu_init() 还是空桩。
+     *
+     * 这里补与显示直接相关、且不依赖 RTOS 的部分：
+     *   - pmu_init() → pmu_init_mt6385() → pmu_init_power_mode() 配置 10 路
+     *     LDO（VA28 / VMC / VIO28 …），正是屏与 DSI 的模拟电源轨；
+     *   - hal_flash_init() / hal_nvic_init()：官方 prvSetupHardware 标配；
+     *   - mipi_power_init()：MIPITX_CON6.RG_LNT_BGR_EN = 0；
+     *   - NVMD 的 backlightType=1 是 BACKLIGHT_TYPE_DISPLAY_PWM，
+     *     官方走 hal_display_pwm_init(26MHz) + set_duty(80)。
+     *     我们此前一直发 DCS 0x51（LCM_BRIGHTNESS 分支）、又试过 GPIO_44
+     *     （ISINK 分支），两个都不是这块屏用的那个。
+     */
+    pmu_init();
+    /* 官方 SystemClock_Config() = hal_clock_init() + pmu_init() + DVFS 升频。
+     * 缺 hal_dvfs_init/target_cpu_frequency 时 CPU 停在上电默认频率，
+     * DSI PLL 的参考时钟/分频基于 SystemCoreClock，主频不对 → DSI 波形频率
+     * 错误 → 面板收不到数据（表现为 TE 不通、FRAME_DONE 不置位）。 */
+    hal_dvfs_init();
+    hal_dvfs_target_cpu_frequency(208000, HAL_DVFS_FREQ_RELATION_H);
+    hal_flash_init();
+    hal_nvic_init();
+    /* 官方 prvSetupHardware()：hal_rtc_init() → hal_dcxo_init()。
+     * DCXO 是 26M 参考时钟源，DSI PHY 的 PLL 靠 RG_MIPI_26M_REQ_EN 请求它。
+     * 不初始化 DCXO 模拟参数（EXT_DCXO_CTL_EN 等），26M 不干净 → DSI 波形
+     * 锁不住 → 面板收不到数据。 */
+    hal_rtc_init();
+    hal_dcxo_init();
+    ((MIPITX_CONFIG_REGISTER_T *)MIPI_TX_CFG_BASE)
+        ->mipitx_con6_register.field.RG_LNT_BGR_EN = 0;
+    hal_display_pwm_init(HAL_DISPLAY_PWM_CLOCK_26MHZ);
+    hal_display_pwm_set_duty(80);
+    __asm volatile ("cpsie i" ::: "memory");
+#endif
+
+#ifdef W2_USB_LOG
+    /* 官方 demo 的 prvSetupHardware() 里 hal_nvic_init() 是标配，
+     * 而本工程此前从未调用过它 —— 中断根本没被初始化。 */
+    hal_nvic_init();
+    /* 官方 usb_cdc_demo 的 main() 里明确开了这两处全局中断；USB 枚举靠中断
+     * 驱动，PRIMASK 一直是 1 的话 usb_hisr() 也等不到任何事件。 */
+    __asm volatile ("cpsie i" ::: "memory");
+    __asm volatile ("cpsie f" ::: "memory");
+
+    /* 强制 USB 初始化，**不调用 usb_boot_init()**。
+     * 后者开头有 if (is_vusb_ready())，那个函数读 PMU 的 CHRDET 判断 USB
+     * 供电；W2 用 MT6385，与 HDK 参考板 PMU 不同，读不到就把整个 usb_init()
+     * 跳过了。这里 USB 线肯定插着（BROM 刚枚举过），直接初始化即可。
+     * usb_hisr() 是轮询式 HISR，无调度器也能把枚举跑完。 */
+    if (usb_init()) {
+        uint32_t guard;
+        for (guard = 0u;
+             guard < 200000u && USB_Get_Device_State() != DEVSTATE_CONFIG;
+             guard++) {
+            usb_hisr();
+        }
+    }
+#endif
+
+    /* 时间基准必须最先就绪：后面所有初始化都要靠它做延时 */
     w2_hal_time_init();
+    w2_dbg_mark(W2_ST_TIME_INIT);
+
+    /* RTC：**开机只读这一次**，顺带判定是否需要写初值。
+     * 放在这里而不是主循环里，理由见 rtc_boot_sync() 的注释。 */
+    g_boot_dt_ok = rtc_boot_sync(&g_boot_dt);
 
     /* 1. HAL 初始化 */
-    w2_gpio_init();
-    w2_i2c_init();
-    w2_pmu_init();
-    w2_display_init();
+    w2_gpio_init();      w2_dbg_mark(W2_ST_GPIO);
+    w2_i2c_init();       w2_dbg_mark(W2_ST_I2C);
+    /* w2_pmu_init() 内部还会补两件此前全工程缺失的事：
+     *   hal_sleep_manager_init()   —— 长按关机（enter_power_off_mode）的前置条件；
+     *   hal_charger_meter_init()   —— AUXADC 电量计，w2_pmu_get_battery() 的数据源。 */
+    w2_pmu_init();       w2_dbg_mark(W2_ST_PMU);
+    w2_display_init();   w2_dbg_mark(W2_ST_DISPLAY);
+
+    /* 背光开起来：走 PMU ISINK 通道 0（实测唯一有效的通路）。
+     * 亮度先给 60%，翻拍和肉眼看都够；要调就改这个数。
+     * （长按调亮度那条实验通路已经删掉，见 on_power_key） */
+    w2_display_set_brightness(60);
+
+    /* 开机第一帧。
+     *
+     * 报告打开时推白屏：既是第 0 帧（证明链路通），也是无屏读回时最容易用
+     * 肉眼确认的画面；而且报告里的显示诊断（PSCON / WROICON / apply_setting
+     * 返回值）必须在**真正送过一帧之后**采 —— apply_setting() 只在送显路径里
+     * 被调用，不推帧就读，拿到的是变量初值（-999）和 PSCON=0，什么都证明不了。
+     *
+     * 报告关闭时（默认）推**纯黑**：面板在 LVGL 起来之前就有确定内容，不会
+     * 显示上一次残留的随机像素；同时避免"白 → 黑"闪一下（表盘是深色主题）。
+     * 之后主循环立刻由 LVGL 画表盘，屏不会一直黑着。 */
+#ifdef W2_BOOT_REPORT
+    w2_lcd_clear(0xFFFFu);
+
+    /* 自检报告放在显示初始化之后：实测在此之前写 flash 会静默失败
+     * （擦写在更早的阶段返回错误），这里已经有"能写"的实证。 */
+    w2_report_run();
+#else
+    w2_lcd_clear(0x0000u);
+#endif
+
+#ifdef W2_GEOM_UI
+    /* 标定一帧：4 个纯色块 + 可见圆 + 圆心十字 + 安全区刻度。
+     *
+     * 背光已经确定走 **PMU ISINK 通道 0**（另一条线：DCS 0x51 无效，
+     * GPIO_44 是面板供电、切成 PWM 会直接黑屏）。这里直接把背光开起来，
+     * 亮度给 180/255，方便翻拍时看清颜色和边缘。 */
+    w2_lcd_backlight_isink_level(180u);
+    w2_geom_screen();
+    for (;;) {
+        w2_dbg_feed();
+        w2_hal_delay_ms(200u);
+    }
+#endif
+
+#ifdef W2_LCD_SELFTEST
+    /* 屏幕自检：整屏轮播纯色，永不返回。
+     * 后面的 port / 传感器 / LVGL 全部跳过 —— 这一版只回答一个问题：
+     * 初始化命令到底有没有变成屏幕上的像素。 */
+    w2_lcd_selftest();
+#endif
+
+    /* ============ 启动关卡颜色探针 ============
+     * 板子没有可读日志，而"卡在哪一步"是当前最需要的信息。
+     * 做法：每过一个关卡就把整屏刷成一种颜色（覆盖前一种），于是
+     * **最后看到的颜色 = 最后一个跑完的关卡**：
+     *   白   → 卡在 w2_report_run()
+     *   蓝   → 卡在 w2_port_init()
+     *   绿   → 卡在传感器初始化
+     *   红   → 卡在 lv_init() / 显示驱动注册
+     *   黄   → 卡在 w2_watchface_init()，或主循环里 lv_timer_handler 没产出
+     *   黑底白字 → 全部跑通，就是表盘
+     * 定位完就把这几句删掉。 */
+#define W2_PROBE(c)  do { } while (0)
 
     /* 1.5 板级外设（GNSS/音频），由 port 层实现 */
-    w2_port_init();
+    W2_PROBE(0x001Fu);                    /* 蓝：port_init 之前 */
+    w2_port_init();      w2_dbg_mark(W2_ST_PORT);
 
     /* 2. 传感器初始化 */
-    w2_bmi160_init();
-    w2_yas533_init();
-    w2_mt2511_init();
+    W2_PROBE(0x07E0u);                    /* 绿：port_init 返回 */
+    w2_bmi160_init();    w2_dbg_mark(W2_ST_BMI160);
+    w2_yas533_init();    w2_dbg_mark(W2_ST_YAS533);
+    w2_mt2511_init();    w2_dbg_mark(W2_ST_MT2511);
 
     /* 3. LVGL 初始化 */
-    lv_init();
-    lv_disp_draw_buf_init(&g_draw_buf, g_buf, NULL, W2_SCREEN_W * 10);
+    W2_PROBE(0xF800u);                    /* 红：三个传感器都返回了 */
+    lv_init();           w2_dbg_mark(W2_ST_LVGL_INIT);
+    lv_disp_draw_buf_init(&g_draw_buf, g_buf, NULL, W2_SCREEN_W * W2_SCREEN_H);
 
     static lv_disp_drv_t disp_drv;
     lv_disp_drv_init(&disp_drv);
@@ -63,15 +949,80 @@ void w2_app_main(void)
     disp_drv.ver_res = W2_SCREEN_H;
     disp_drv.flush_cb = lvgl_flush_cb;
     disp_drv.draw_buf = &g_draw_buf;
+    /* 整屏刷新：LVGL 每次都重画整个屏幕、只调一次 flush(0,0,320,320)。
+     * 分块推屏在实机上只出 ROI 背景色，整屏推屏已验证可正确显示。 */
+    disp_drv.full_refresh = 1;
     lv_disp_drv_register(&disp_drv);
+    w2_dbg_mark(W2_ST_DISP_DRV);
 
-    /* 4. 表盘系统 */
+    /* 4. 界面 */
+    W2_PROBE(0xFFE0u);                    /* 黄：LVGL 起来了；之后交给 LVGL 画 */
+#ifdef W2_KEY_PROBE
+    /* 诊断版：屏幕画成电源键引脚电平表，用来确定按键接在哪个 GPIO。
+     * 结论一旦确认，就把这里换回表盘，并把引脚写进 w2_gpio_read()。 */
+    w2_key_probe_init();
+#else
     w2_watchface_init();
+    w2_btn_init(on_power_key);            /* 电源键 → 短按换表盘 / 长按关机 */
+#ifdef W2_BTN_DIAG
+    diag_create();                        /* 屏上按键诊断角标 */
+#endif
+#endif
+#ifdef W2_CALIB_UI
+    /* 校准图：表盘已能显示，先核对颜色/几何/亮度。背光拉到最大便于观察。 */
+    w2_calib_screen();
+    w2_lcd_set_backlight(255u);
+    w2_backlight_variant(0);              /* 从 A（GPIO 输出高）开始 */
+#endif
+
+    /* 把开机读到的时间立刻喂给表盘一次。
+     * 不喂的话，第一个 1Hz tick 之前表盘显示的是状态结构体的初值 12:00:00，
+     * 上电后会有最多 1 秒的"错时间"，翻拍时很容易被当成走时 bug。 */
+    if (g_boot_dt_ok && g_boot_dt.year >= 2001u) {
+        w2_watch_state_t st0 = *w2_watchface_get_state();
+
+        st0.hour    = g_boot_dt.hour;
+        st0.minute  = g_boot_dt.minute;
+        st0.second  = g_boot_dt.second;
+        st0.day     = g_boot_dt.day   ? g_boot_dt.day   : st0.day;
+        st0.month   = g_boot_dt.month ? g_boot_dt.month : st0.month;
+        st0.year    = g_boot_dt.year;
+        st0.weekday = g_boot_dt.weekday;        /* 0=周日 … 6=周六 */
+        w2_watchface_set_state(&st0);
+    }
+    w2_dbg_mark(W2_ST_WATCHFACE);
+
+    /* 初始化全部走完：先记一笔"进主循环"，再关看门狗并把完成标记写成最后一条，
+     * 这样日志里最后一条是 DONE，读的时候一眼能分辨"跑完了"和"卡在某处" */
+    w2_dbg_mark(W2_ST_MAIN_LOOP);
+    w2_dbg_done();
 
     /* 5. 主循环 */
     uint32_t last_tick = 0;
     uint32_t lv_last_ms = w2_hal_millis();
+
+    /* ---- 时基自检 ----
+     * w2_hal_millis() 读 32K 自由计数器，失败时返回 0。若它恒为 0，
+     * lv_tick_inc() 永远不会被调用 → LVGL 的所有定时器都不到期 →
+     * 屏幕只停在最后一次 w2_lcd_clear() 的颜色上，永远不会画出界面。
+     * 这里隔 50ms 采两次，不动就说明时基是死的。 */
+    {
+        uint32_t t1 = w2_hal_millis();
+        w2_hal_delay_ms(50);
+        if (w2_hal_millis() == t1) {
+            w2_lcd_clear(0xF81Fu);        /* 品红：毫秒时基不动 */
+        }
+    }
+
+    uint32_t boot_ms = w2_hal_millis();
+    uint32_t probe_done = 0;
+    uint32_t batt_last_ms = 0u;          /* 0 = 还没采过电量，第一秒就采 */
+
     for (;;) {
+        /* 喂狗放在最前面：hal_wdt_disable() 在这颗芯片上无效（实测万次仍然
+         * 15 秒复位），不喂狗就会跑 15 秒后自动重启，永远停在初始化阶段。 */
+        w2_dbg_feed();
+
         uint32_t now = w2_hal_millis();
 
         /* LVGL 的心跳：lv_conf.h 里 LV_TICK_CUSTOM=0，必须由外部推进，
@@ -86,11 +1037,75 @@ void w2_app_main(void)
 #endif
         lv_timer_handler();               /* 驱动 LVGL */
 
+#ifdef W2_BOOT_REPORT
+        /* 报告定期回写：按键事件数 / 表盘切换次数只有操作后才有值，
+         * 开机 3 秒那次永远采样不到。策略见 s_rpt_write_ms 的定义处。 */
+        {
+            uint32_t ev    = w2_pwrkey_event_count();
+            uint32_t since = (uint32_t)(now - s_rpt_write_ms);
+
+            if (since >= 3000u && (ev != s_rpt_pwrkey_ev || since >= 30000u)) {
+                s_rpt_pwrkey_ev = ev;
+                s_rpt_write_ms  = now;
+                s_rpt_flush_ms_max = g_lv_flush_ms_max;
+                rpt_update_late(7u);
+            }
+        }
+#endif
+
+        /* 开机 3 秒后判一次：LVGL 有没有真的调过 flush。
+         *   橙色 → 时基正常但 LVGL 一次都没刷 → 屏幕没被标脏 / 刷新定时器没跑
+         *   仍是黄 → LVGL 在刷，但图层送显没画出东西（问题在 flush 内部） */
+        if (!probe_done && (uint32_t)(now - boot_ms) > 3000u) {
+            probe_done = 1;
+            if (g_lv_flush_cnt == 0u) {
+                w2_lcd_clear(0xFD20u);    /* 橙：LVGL 从未刷新 */
+            }
+#ifdef W2_BOOT_REPORT
+            /* 补写"晚到"的几项：
+             *   word46 = flush 历史最大耗时（判断刷新率上没上来）
+             *   word47/48 = 电池首次电压 / 百分比（判断电量读得对不对）
+             *   word49/50 = LVGL 空闲堆 / 表盘切换次数
+             *   word51 = 帧同步状态   word52 = 累计降级次数
+             * 这几项在主循环里才有值，所以报告要分两次落盘。
+             * 全程只写这一次 flash，前后都喂狗。 */
+            s_rpt_flush_ms_max = g_lv_flush_ms_max;
+            rpt_update_late(7u);
+#endif
+        }
+
         /* GNSS：每轮都读串口，保证行装配不丢字节；解析结果留在驱动里 */
         w2_gnss_poll();
 
+        /* 尺寸对照实验已经做完（结论：整屏推屏 OK，10 行分块不行），
+         * 这里不再推测试图案，屏幕完全交给 LVGL 的整屏刷新。 */
+
+        /* 之前这里有两段调试代码，已删除：
+         *   1. 背光 A/B 每 8 秒切换 —— B 档会把 GPIO_44 复用成 DISP_PWM，
+         *      而 44 是面板模拟电源使能，切过去屏幕直接断电。表现为
+         *      「每 8 秒黑一次」，当时被误当成刷新慢。
+         *   2. 马达脚盲试 —— 开机 15 秒后阻塞 8 秒逐个脉冲 GPIO45~48，
+         *      会让手表莫名振动、界面冻住 8 秒。
+         * 结论：背光是 PMU ISINK 通道 0（已验证），马达脚尚未定位，
+         * 真要找再单独做一版，不要留在正常固件里。 */
+
+#ifdef W2_KEY_PROBE
+        w2_key_probe_tick();              /* 电源键引脚探测（诊断版） */
+#else
+        w2_btn_poll();                    /* 电源键：去抖 + 短按/长按事件 */
+#ifdef W2_BTN_DIAG
+        diag_update(now);                 /* 屏上角标：K 电平 / E 事件数 / Hz */
+#endif
+#endif
+
         if (now - last_tick >= 1000) {    /* 每秒 */
             last_tick = now;
+
+            /* 帧同步状态快照。必须**每秒**刷新：同步降级后每 300 帧会自愈
+             * 重试，状态是会变的，只快照一次会读到过期值。
+             * 默认镜像用调试器看这两个变量；验证版写进报告 word51/word52。 */
+            g_fsync_status      = w2_lcd_frame_sync_status();
+            g_fsync_degrade_cnt = w2_lcd_fsync_degrade_count();
 
             /* 汇总本秒所有状态变更，最后只提交一次 —— 因为
              * w2_watchface_set_state() 内部会触发 refresh()，提交多次就等于
@@ -109,9 +1124,7 @@ void w2_app_main(void)
 
 #ifdef W2_SIM
             /* 仿真：没有真实 RTC，用软件时钟把表盘时间走起来，用于验证
-             * update() 的每秒刷新链路。
-             * TODO(真机)：linkit port 层目前还没有把 MT2523 的 RTC 接进来，
-             * 真机跑起来时 time 不会自增，需要补一个 w2_rtc_get() 之类的接口。
+             * update() 的每秒刷新链路（真机构建走下面的 w2_time_get()）。
              * 传感器在仿真里是空实现，这里给步数递增 + 读一次电量，
              * 便于观察 refresh() 是否真的被调用。 */
             if (++st.second >= 60) {
@@ -122,8 +1135,59 @@ void w2_app_main(void)
                 }
             }
             st.steps  += 3;
-            st.battery = w2_pmu_get_battery();
+            /* 仿真的 mock 电量恒为有效值；有效性照样从 HAL 问，保持两条路径
+             * 的判定逻辑一致（否则仿真里表盘会一直显示 "--%"）。 */
+            st.battery       = w2_pmu_get_battery();
+            st.battery_valid = w2_pmu_battery_valid();
+#else
+            /* 真机：时间来自 PMU RTC（独立电源域，换电池也不丢）。
+             *
+             * 开机时 rtc_boot_sync() 已经读过一次完整时间、并且判过"要不要写
+             * 初值"。这里**每秒只读时分秒**，不再做判初值/写 RTC 那套动作。
+             *
+             * 星期约定（全工程统一）：**0=周日, 1=周一 … 6=周六**。
+             * hal_rtc_set_time 内部把 week+1 写进寄存器、hal_rtc_get_time 再 -1
+             * 读回，SDK 这一层已经是 0..6 自洽的，所以这里**不再做任何 ±1**。
+             * 原来的 (wk % 7) + 1 是多余的一次映射，正好把周五(5) 变成周六(6)
+             * —— 这就是"设 2026-11-06 却显示 SAT"的 off-by-one 来源。 */
+            {
+                w2_datetime_t dt;
+
+                if (w2_time_get(&dt)) {
+                    st.hour    = dt.hour;
+                    st.minute  = dt.minute;
+                    st.second  = dt.second;
+                    st.day     = dt.day   ? dt.day   : st.day;
+                    st.month   = dt.month ? dt.month : st.month;
+                    st.year    = dt.year;
+                    st.weekday = dt.weekday;
+                }
+                /* 读失败时保留上一秒的值：RTC 偶发抖动不该让表盘冻住或跳 0 */
+            }
 #endif
+
+            /* 电量：每 10 秒采一次（原来每秒一次）。
+             * 读电池电压要切 PMU AUXADC 通道并等转换，每秒一次既无意义，
+             * 也会和 RTC / 按键抢 PMU 寄存器访问。10 秒对电量显示足够了。
+             * batt_last_ms == 0 表示"还没采过"，第一秒就采一次。
+             *
+             * 采集失败时**保持未知态**（battery_valid 保持 false），表盘继续
+             * 显示 "--%"；下一次 10 秒再试，绝不把 0% 当成事实喂给界面。 */
+            if (batt_last_ms == 0u ||
+                (uint32_t)(now - batt_last_ms) >= W2_BATT_PERIOD_MS) {
+                batt_last_ms  = now;
+                st.battery       = w2_pmu_get_battery();
+                st.battery_valid = w2_pmu_battery_valid();
+                /* 充电状态只有在电量可信时才有意义（同一路 AUXADC/CHRDET） */
+                st.is_charging   = st.battery_valid ? w2_pmu_is_charging() : false;
+#ifdef W2_BOOT_REPORT
+                /* 首次读数单独留一份给自检报告：百分比来自分段表，可能写错；
+                 * mV 是 ADC 原始量，能独立验证分段表。 */
+                s_rpt_batt_mv    = w2_pmu_get_battery_mv();
+                s_rpt_batt_pct   = st.battery;
+                s_rpt_batt_valid = st.battery_valid;
+#endif
+            }
 
             w2_watchface_set_state(&st);
             w2_watchface_tick_1s();

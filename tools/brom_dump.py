@@ -166,6 +166,14 @@ def find_new_port(baseline, seconds):
     return None
 
 
+def read32_safe(link, addr, dwords, echo_timeout=0.5):
+    """read32 的带异常版本：设备中途复位时写会抛异常，转成普通失败返回。"""
+    try:
+        return read32(link, addr, dwords, echo_timeout)
+    except Exception as e:
+        return b"", None, "读异常 %s（设备可能已复位）" % type(e).__name__
+
+
 def main():
     ap = argparse.ArgumentParser(description="BROM 只读回读器")
     ap.add_argument("--port", help="直接指定端口")
@@ -183,6 +191,7 @@ def main():
 
     deadline = time.time() + args.seconds
     link = None
+    base = set()
     if not args.port:
         base = {p.device for p in list_ports.comports()}
         print("已记录 %d 个现有串口，等待新设备……（请现在插线）" % len(base))
@@ -204,12 +213,23 @@ def main():
             time.sleep(0.2)
             continue
         print("握手……")
-        if handshake(lnk):
+        try:
+            ok = handshake(lnk)
+        except Exception as e:
+            # 端口刚枚举出来时 CDC 还没就绪，写会超时；设备复位途中也会这样。
+            # 这里绝不能让它冒出去把整个进程带走——现在设备可能在反复复位，
+            # 必须能一直重试到抓稳一个完整会话。
+            print("  握手异常（%s），继续等……" % type(e).__name__)
+            ok = False
+        if ok:
             link = lnk
             print("握手成功 ✅")
             break
         print("  握手失败，继续等……")
-        lnk.close()
+        try:
+            lnk.close()
+        except Exception:
+            pass
         base.add(dev)
         time.sleep(0.2)
 
@@ -243,7 +263,7 @@ def main():
         dwords = min(args.chunk, (end - pos) // 4)
         if dwords <= 0:
             break
-        d, st, note = read32(link, pos, dwords)
+        d, st, note = read32_safe(link, pos, dwords)
         if not d:
             print("\n在 %08X 处失败：%s" % (pos, note))
             print("已读 %d 字节" % len(buf))

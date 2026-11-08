@@ -1,0 +1,30 @@
+{
+ "source": "原厂固件运行时 AT+EREG=0,<hex> 实读 (COM5 ATCI, 115200)",
+ "base": "EINT_BASE = 0xA2030300 (mt2523.h:250)",
+ "regs": {
+  "0xA2030300 EINT_STA": 0,
+  "0xA2030310 EINT_EEVT": 1,
+  "0xA2030320 EINT_MASK": 65023,
+  "0xA2030340 EINT_WAKEUP_MASK": 65023,
+  "0xA2030360 EINT_SENS": 0,
+  "0xA2030380 EINT_DUALEDGE_SENS": 0,
+  "0xA20303C0 EINT_DOMEN": 513
+ },
+ "decode": {
+  "EINT_MASK": "0=未屏蔽(使能),1=已屏蔽。0xFDFF 只有 bit9=0 → 全芯片仅 EINT9 使能",
+  "EINT_WAKEUP_MASK": "同上，仅 EINT9 可在睡眠时唤醒",
+  "EINT_SENS": "0=电平触发(非边沿)",
+  "EINT_DUALEDGE_SENS": "0=非双边沿",
+  "EINT_DOMEN": "bit0 + bit9 → EINT9 域已使能",
+  "EINT_CON[8..14]": "全 0，去抖未启用，POL=0 低电平有效"
+ },
+ "pinmap": "HAL_GPIO_11_EINT9 = 1 (hal_pinmux_define.h:125); 官方 GPIO 表 GPIO_11 mode=1 输入=1",
+ "conclusion": "CTP 触摸中断 = GPIO_11 / EINT9，电平触发、低有效、支持睡眠唤醒",
+ "ite7258": {
+  "i2c_8bit": "0x8C",
+  "i2c_7bit": "0x46",
+  "bus": "HAL_I2C_MASTER_0",
+  "speed": "400kHz",
+  "sdk_driver": "driver/board/component/touch_panel/ctp_ite_it7xxx/it7258/"
+ }
+}

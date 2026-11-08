@@ -24,6 +24,9 @@ LVGL_PATH  ?= third_party/lvgl
 MINMEA_PATH = third_party/minmea
 MINIMP3_PATH = third_party/minimp3
 BUILD       = build
+# 「验证版」用独立的构建目录：默认版的 .o 和它互不污染，
+# 不然改一个宏不会触发重编（make 不看编译选项是否变化）。
+BUILD_VERIFY = build_verify
 
 TARGET      = w2_firmware
 
@@ -44,8 +47,15 @@ INC  = -I. \
 
 # ---- 公共源文件（应用层 + HAL 接口 + 传感器 + GNSS + 音频） ----
 APP_SRC = main.c \
+          apps/input/w2_button.c \
+          apps/diag/w2_key_probe.c \
           apps/watchface/w2_watchface.c \
           apps/watchface/w2_panel_oem.c \
+          apps/watchface/w2_face_loader.c \
+          apps/watchface/w2_faces.c \
+          apps/watchface/w2_hand_loader.c \
+          apps/watchface/w2_hands.c \
+          apps/watchface/watchface_analog.c \
           apps/watchface/watchface_digital.c \
           apps/watchface/watchface_sport.c \
           apps/widgets/w2_widgets.c \
@@ -53,16 +63,89 @@ APP_SRC = main.c \
           hal/drivers/w2_bmi160.c \
           hal/drivers/w2_yas533.c \
           hal/drivers/w2_mt2511.c \
+          hal/drivers/w2_dbg.c \
           hal/gnss/w2_gnss.c \
           $(MINMEA_PATH)/minmea.c
 
-.PHONY: all sim fetch clean
+.PHONY: all sim fetch clean verify _verify_bin
+# 显式指定默认目标：验证版规则也在本文件里，别让 "第一个目标" 的隐式规则
+# 把 `make`（不带参数）变成 `make verify`。
+.DEFAULT_GOAL := all
 
 # ============================================================================
 # 目标 1：交叉编译到 MT2523（真机）
 # ============================================================================
 ARM_CFLAGS = -mcpu=cortex-m4 -mthumb -mfloat-abi=hard -mfpu=fpv4-sp-d16 \
              -Os -ffunction-sections -fdata-sections -Wall -Wextra -fno-common
+
+# W2 本板必需的板级开关（真机实测得出，见 docs/系统审查.md）：
+#   W2_LCD_NO_IRQ        —— 不把 LCD 中断挂到 NVIC（PRIMASK 一直是 1，本来也不会触发）
+#   W2_NO_SLEEP_MANAGER  —— 不注册 SDK 的睡眠句柄。本工程没有调度器、没初始化睡眠管理，
+#                           这一步调用来自预编译库，没有任何用处，却要额外依赖一套
+#                           未初始化的状态。
+ARM_CFLAGS += -DW2_LCD_NO_IRQ -DW2_NO_SLEEP_MANAGER
+
+# 屏幕自检模式（临时）：
+#   W2_LCD_SELFTEST  —— 显示初始化后立刻整屏轮播 白/红/绿/蓝/黑，不再往下跑。
+#   W2_DBG_STEP_MS=0 —— 关掉每阶段 1 秒的探针延时。探针任务已完成（LCD 全流程
+#                       均已通过），留着它只会让开机多花 40 秒、把屏幕点亮推迟，
+#                       白白增加观察难度。
+#   W2_LCD_POWER_CYCLE —— 官方 power_on/off 模型（见 mt25x3_hdk_lcd.c 的
+#                       bsp_lcd_init/update_screen）：init 收尾 power_off，每次
+#                       送显前 power_on、送完 power_off，靠面板自刷新保持画面。
+#                       这是 ATCI 实测「官方稳态显示组时钟全关/寄存器全 0」的
+#                       根因，也是我们固件与官方结构上最大的差异。去掉即回退。
+#   W2_LCD_POWER_OFF_SKIP_ULPS —— 可选：power_off 时只关 MTCMOS、不进 ULPS，
+#                       绕开 display_dsi_deinit() 里两处无超时死等（DSI 未起波时
+#                       会永久卡住）。默认不开，先按官方完整流程试。
+# 注意：**不要**定义 W2_LCD_DP_OFFICIAL。
+# 它会在 display_dsi_init() 之后把 0xA0480010 bit0 清 0，而这正是
+# display_dsi_init() 第一行 `|= 0x1` 设置的"数据通路切到 DSI"位。
+# 清掉它 = LCD 数据不走 DSI = 面板零响应（TE/FRAME_DONE/读ID 全部失败）。
+# 当初清这一位的依据是"ATCI 实测官方运行时此位=0"，但后来证实那是在官方
+# 显示模块断电状态下读的（该区寄存器本就全 0），是个假证据。
+# 【2026-11-06】黑屏已解决，自检模式关闭，恢复真正的应用流程：
+#   显示初始化 → 推一帧白（已验证可见）→ 自检报告 → 外设/传感器 → LVGL 表盘 → 主循环
+# 当初打开 W2_LCD_SELFTEST 是因为"初始化全过但屏不亮"，需要一个不依赖 LVGL 的
+# 最小可见画面来判断链路。现在链路已确认（白底 + 黑字 W2 HELLO 实测可见），
+# 留着它只会让固件在自检结尾无限挂起、靠看门狗复位，永远进不了应用。
+# 需要再回到诊断模式时，加回 -DW2_LCD_SELFTEST 即可。
+# 【2026-11-08】真机确认电源键完全失效（长按被 PMU 硬件吞掉、短按收不到事件），
+# 根因是 powerkey_pmu_init() 从未被调用 —— 它负责置 PWRHOLD 保持供电、并把
+# PMU_RG_PKEY_LPEN 清零以关闭"长按硬件关机"。这两个 API 都在
+# HAL_KEYPAD_FEATURE_POWERKEY 宏内，所以必须显式打开。
+ARM_CFLAGS += -DW2_DBG_STEP_MS=0 -DW2_CLOCK_INIT -DW2_OFFICIAL_BOOT -DHAL_KEYPAD_FEATURE_POWERKEY
+
+# ---- 诊断开关（默认全关，需要时再逐条打开） ----
+# W2_BOOT_REPORT  —— 开机自检报告：写 flash（0x08380000 起）记录构建指纹、
+#                    各外设 init 结果、I2C 扫描位图、PMU 快照、LVGL 单次 flush
+#                    历史最大耗时（word46）、电池首次 mV/百分比（word47/48）。
+#                    打开代价：开机多做 6~7 次 flash 擦写 + 全总线 GPIO 位翻转
+#                    I2C 扫描 + 推一整屏白，肉眼可见地把"屏亮起来"推迟几秒。
+#                    默认关闭的理由是 bring-up 已结束：这些数现在屏上直接能看。
+#                    关闭时：不开机白屏（改推黑，避免白闪），其余功能完全一样。
+# W2_LCD_DIAG_TL  —— 每次 flush 后在 flash 里记一组 DSI/PHY 时间序列
+#                    （t=0/+1/+20/+200ms）。**内部有 221ms 阻塞延时**，
+#                    打开后刷新率会被压到 4fps 左右，只在查 DSI 卡死时用。
+# ARM_CFLAGS += -DW2_BOOT_REPORT
+# ARM_CFLAGS += -DW2_LCD_DIAG_TL
+
+# 供 `make verify` 追加定义用（默认空，不影响默认构建）
+ARM_EXTRA_CFLAGS ?=
+ARM_CFLAGS += $(ARM_EXTRA_CFLAGS)
+
+# 按键链诊断：屏上左下角叠一小块字（PMU 原始电平 K / 事件数 E / 主循环 Hz）。
+# 用来定位"按了没反应"到底卡在哪一环：读不到键、采样漏掉、还是下游没效果。
+# 2026-11-06：已确认读取正常（K 会随按键变化），但事件数不增 ——
+# 根因是主循环一轮比一次按键还长。改用边沿即认后代码已修，
+# 但整屏刷新速度这个问题还留着，诊断角标暂时关掉以免挡住表盘。
+# ARM_CFLAGS += -DW2_BTN_DIAG
+
+# 电源键引脚探测版：屏幕画成 PMU 电源键状态表。
+# 2026-11-06 已确认按键是 PMU 硬件电源键（不是 GPIO），结论已落到
+# hal/w2_hal.h 的 w2_key_power_pressed()，所以这个宏平时关掉；
+# 以后要复查按键读数，再加回来即可。
+# ARM_CFLAGS += -DW2_KEY_PROBE
 
 # 源码里统一写 #include "lvgl/lvgl.h"（与 PC 仿真的 port/sim/lvgl/lvgl.h 同构），
 # 所以头文件搜索路径要放 LVGL 仓库的【父目录】，即 third_party/，
@@ -108,7 +191,21 @@ ARM_INC = $(INC) \
           -DW2_AUDIO_USE_MINIMP3 \
           -DLOG_POOL_ITEMS=128 \
           -DSYSLOG_QUEUE_LENGTH=512 \
-          -DLOG_QUEUE_WAITING_TIME=20
+          -DLOG_QUEUE_WAITING_TIME=20 \
+          -I$(USB_DEMO) -I$(USB_DEMO_INC) \
+          -D__MTK_TARGET__
+
+# ---- 官方 USB CDC-ACM 栈（可读日志通道）----
+# 来自 SDK 自带例程 project/mt2523_hdk/hal_examples/usb_cdc_demo，
+# 文档明确标注 "The project runs without FreeRTOS"，正好匹配本工程。
+# 例程把整套 USB 栈自包含在 src/usb_demo/ 下，不依赖 middleware/MTK/usb。
+USB_DEMO     = $(SDK_PATH)/project/mt2523_hdk/hal_examples/usb_cdc_demo/src/usb_demo
+USB_DEMO_INC = $(SDK_PATH)/project/mt2523_hdk/hal_examples/usb_cdc_demo/inc
+USB_SRC      = $(USB_DEMO)/usb.c \
+               $(USB_DEMO)/usb_custom.c \
+               $(USB_DEMO)/usb_main.c \
+               $(USB_DEMO)/usb_resource.c \
+               $(USB_DEMO)/usbacm_drv.c
 
 # 上面三个 syslog 配置项：kernel/service/src/syslog.c 直接使用，但公开仓库里
 # 没有任何地方定义它们（官方工程是每个 app 的 task_def.h 提供）。
@@ -154,10 +251,42 @@ SDK_HAL_SRC := $(wildcard $(SDK_PATH)/driver/chip/mt2523/src/*.c)
 # hal_log.c 与 FreeRTOS 的 tasks.c 都依赖它们。
 SDK_SERVICE_SRC := $(wildcard $(SDK_PATH)/kernel/service/src/*.c)
 
-ARM_SRCS = $(APP_SRC) $(ARM_PORT) $(SDK_SYSTEM) $(RTOS_SRC) $(SDK_HAL_SRC) $(SDK_SERVICE_SRC) $(SDK_STARTUP) $(LVGL_SRC)
+ARM_SRCS = $(APP_SRC) $(ARM_PORT) $(SDK_SYSTEM) $(RTOS_SRC) $(SDK_HAL_SRC) $(SDK_SERVICE_SRC) $(SDK_STARTUP) $(LVGL_SRC) $(USB_SRC)
 ARM_OBJS = $(patsubst %.s,$(BUILD)/arm_%.o,$(patsubst %.c,$(BUILD)/arm_%.o,$(ARM_SRCS)))
 
 all: $(BUILD)/$(TARGET).bin
+
+# ============================================================================
+# 目标 1b：「验证版」构建 —— 与默认版**只差一个** -DW2_BOOT_REPORT
+#
+# 为什么要它：默认镜像把开机自检报告整段编掉了，上机后就没法回答
+# "帧同步到底生效没有 / 电量读到多少 / LVGL 堆稳不稳"——而那恰恰是决定
+# 下一步要不要推翻时基方案的依据，等于白刷一次机。
+#
+# 严格边界（改这里请三思）：
+#   · 只加 -DW2_BOOT_REPORT；
+#   · W2_LCD_NO_IRQ / W2_NO_SLEEP_MANAGER / W2_DBG_STEP_MS=0 /
+#     W2_CLOCK_INIT / W2_OFFICIAL_BOOT 全部原样继承；
+#   · **不打开 W2_LCD_DIAG_TL** —— 它每帧 221ms 阻塞，会把刷新率重新压回
+#     4fps，验证版的目的一（看刷新率）当场作废；
+#   · 产物落 build_verify/，复制成 build/w2_firmware_verify.bin，
+#     **不覆盖** 默认版 build/w2_firmware.bin。
+#
+# 注意：两套配置用各自的 BUILD 目录，因为 make 不跟踪编译选项变化，
+# 共用一个目录会出现"改了宏却不重编"的假成功。
+# ============================================================================
+VERIFY_CFLAGS = -DW2_BOOT_REPORT
+
+verify:
+	@$(MAKE) --no-print-directory BUILD=$(BUILD_VERIFY) \
+	    ARM_EXTRA_CFLAGS="$(VERIFY_CFLAGS)" _verify_bin
+	@mkdir -p $(BUILD)
+	@cp $(BUILD_VERIFY)/$(TARGET).bin $(BUILD)/$(TARGET)_verify.bin
+	@echo "[verify] output : $(BUILD)/$(TARGET)_verify.bin"
+	@echo "[verify] defs   : $(VERIFY_CFLAGS)  (other macros same as default)"
+
+# 内部目标：由上面的子 make 以 BUILD=build_verify 展开，产出 build_verify/*.bin
+_verify_bin: $(BUILD)/$(TARGET).bin
 
 $(BUILD)/arm_%.o: %.c
 	@mkdir -p $(dir $@)
@@ -218,4 +347,4 @@ fetch:
 	bash scripts/fetch_deps.sh
 
 clean:
-	rm -rf $(BUILD)
+	rm -rf $(BUILD) $(BUILD_VERIFY)

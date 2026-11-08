@@ -19,14 +19,6 @@ lv_obj_t *w2_widget_hr_create(lv_obj_t *parent)
     return lbl;
 }
 
-lv_obj_t *w2_widget_battery_create(lv_obj_t *parent)
-{
-    lv_obj_t *lbl = lv_label_create(parent);
-    lv_label_set_text(lbl, "100%");
-    lv_obj_set_style_text_color(lbl, lv_color_hex(0x40C4FF), 0);
-    return lbl;
-}
-
 lv_obj_t *w2_widget_meter_create(lv_obj_t *parent, const char *icon, uint32_t color)
 {
     lv_obj_t *row = lv_obj_create(parent);

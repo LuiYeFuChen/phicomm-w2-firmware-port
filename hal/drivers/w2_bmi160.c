@@ -8,8 +8,11 @@
 #include "w2_sensor.h"
 #include "w2_hal.h"
 
-/* I2C 地址（BMI160 默认，SA0 拉高） */
-#define BMI160_I2C_ADDR  0x69u
+/* I2C 地址：BMI160 由 SA0 引脚决定，0x68(SA0=0) 或 0x69(SA0=1)。
+ * 手上没有原理图，两个都试，谁能读出 0xD1 的芯片 ID 就用谁。 */
+#define BMI160_ADDR_SA0_LOW   0x68u
+#define BMI160_ADDR_SA0_HIGH  0x69u
+#define BMI160_CHIP_ID_VALUE  0xD1u
 
 /* 关键寄存器 */
 #define BMI160_CHIP_ID         0x00u   /* 应读出 0xD1 */
@@ -27,24 +30,64 @@ static bool     g_inited = false;
 static uint32_t g_steps  = 0;
 static float    g_acc_scale;   /* LSB -> g */
 static float    g_gyr_scale;   /* LSB -> deg/s */
+static uint8_t  g_addr   = 0;  /* 实际应答的 I2C 地址，0 = 没找到 */
+static uint8_t  g_bus    = 0;  /* 实际所在的总线号 */
+static uint8_t  g_chipid = 0;
+
+uint8_t w2_bmi160_addr(void)   { return g_addr; }
+uint8_t w2_bmi160_chipid(void) { return g_chipid; }
+uint8_t w2_bmi160_bus(void)    { return g_bus; }
 
 bool w2_bmi160_init(void)
 {
+    static const uint8_t cand[2] = { BMI160_ADDR_SA0_LOW, BMI160_ADDR_SA0_HIGH };
+    static const uint8_t buses[2] = { 0u, 2u };   /* I2C0 / I2C2 */
     uint8_t id = 0;
-    if (!w2_i2c_read_reg(BMI160_I2C_ADDR, BMI160_CHIP_ID, &id)) return false;
-    if (id != 0xD1) return false;   /* 芯片 ID 不符 */
+    uint32_t i, b;
 
+    g_inited = false;
+    g_addr = 0;
+    g_bus = 0;
+    g_chipid = 0;
+
+    /* 两条总线 × 两个地址全试一遍：没有原理图时这是唯一可靠的定位方式。
+     * 记下最后读到的芯片 ID，即使不是 0xD1 也留在报告里，方便判断是
+     * "地址错"还是"根本不是这颗芯片"。 */
+    for (b = 0; b < 2u; b++) {
+        for (i = 0; i < 2u; i++) {
+            /* 先用软件时序确认这个地址真的会 ACK——HAL 的读不检查 ACK，
+             * 对不存在的器件也会"成功"并读回 0x00，不能拿它当判据。 */
+            if (!w2_i2c_ping_on(buses[b], cand[i])) {
+                continue;
+            }
+            g_bus = buses[b];
+            g_addr = cand[i];
+            if (w2_i2c_read_reg_on(buses[b], cand[i], BMI160_CHIP_ID, &id)) {
+                g_chipid = id;
+                if (id == BMI160_CHIP_ID_VALUE) {
+                    goto found;
+                }
+            }
+        }
+    }
+    if (g_addr == 0u) {
+        return false;   /* 两条总线两个地址都没有器件应答 */
+    }
+    /* 有人应答但 ID 不对：不是 BMI160，不要往下写配置 */
+    return false;
+
+found:
     /* 量程：加速度 ±4g, 陀螺 ±2000dps */
-    w2_i2c_write_reg(BMI160_I2C_ADDR, BMI160_ACC_RANGE, 0x05);
+    w2_i2c_write_reg(g_addr, BMI160_ACC_RANGE, 0x05);
     g_acc_scale = 4.0f / 32768.0f;   /* ±4g / 2^15 */
     g_gyr_scale = 2000.0f / 32768.0f;/* ±2000dps / 2^15 */
 
     /* 配置并进入 normal 模式 */
-    w2_i2c_write_reg(BMI160_I2C_ADDR, BMI160_ACC_CONF, 0x28);
-    w2_i2c_write_reg(BMI160_I2C_ADDR, BMI160_GYR_CONF, 0x28);
-    w2_i2c_write_reg(BMI160_I2C_ADDR, BMI160_CMD, BMI160_CMD_ACC_NORMAL);
+    w2_i2c_write_reg(g_addr, BMI160_ACC_CONF, 0x28);
+    w2_i2c_write_reg(g_addr, BMI160_GYR_CONF, 0x28);
+    w2_i2c_write_reg(g_addr, BMI160_CMD, BMI160_CMD_ACC_NORMAL);
     w2_hal_delay_ms(5);
-    w2_i2c_write_reg(BMI160_I2C_ADDR, BMI160_CMD, BMI160_CMD_GYR_NORMAL);
+    w2_i2c_write_reg(g_addr, BMI160_CMD, BMI160_CMD_GYR_NORMAL);
     w2_hal_delay_ms(40);
 
     g_inited = true;
@@ -53,10 +96,11 @@ bool w2_bmi160_init(void)
 
 bool w2_bmi160_read(w2_imu_data_t *out)
 {
-    if (!g_inited || !out) return false;
-
     uint8_t buf[12];
-    if (!w2_i2c_read(BMI160_I2C_ADDR, BMI160_DATA_BASE, buf, 12)) return false;
+
+    if (!g_inited || g_addr == 0u || !out) return false;
+
+    if (!w2_i2c_read_on(g_bus, g_addr, BMI160_DATA_BASE, buf, 12)) return false;
 
     /* 顺序: GYR_X GYR_Y GYR_Z ACC_X ACC_Y ACC_Z, 各 2 字节 LE 有符号 */
     int16_t gx = (int16_t)((buf[1] << 8) | buf[0]);

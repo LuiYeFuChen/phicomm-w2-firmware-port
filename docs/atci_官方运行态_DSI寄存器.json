@@ -1,0 +1,162 @@
+{
+  "0xA2090000": {
+    "name": "MIPITX_CON0  (PLL_EN b0, DDSFBK_EN b15)",
+    "value": "0x00005044"
+  },
+  "0xA2090004": {
+    "name": "MIPITX_CON1",
+    "value": "0x0000600E"
+  },
+  "0xA2090008": {
+    "name": "MIPITX_CON2",
+    "value": "0x00000F00"
+  },
+  "0xA209000C": {
+    "name": "MIPITX_CON3",
+    "value": "0x00004008"
+  },
+  "0xA2090010": {
+    "name": "MIPITX_CON4",
+    "value": "0x00000001"
+  },
+  "0xA2090014": {
+    "name": "MIPITX_CON5",
+    "value": "0x00000000"
+  },
+  "0xA2090040": {
+    "name": "MIPITX_CON6",
+    "value": "0x00000000"
+  },
+  "0xA2090044": {
+    "name": "MIPITX_CON7",
+    "value": "0x00002200"
+  },
+  "0xA2090050": {
+    "name": "MIPITX_CON8",
+    "value": "0x00001666"
+  },
+  "0xA2090054": {
+    "name": "MIPITX_CON9  (LN_META_CTRL b15)",
+    "value": "0x00008000"
+  },
+  "0xA2090084": {
+    "name": "MIPI_LCDDS   (PW_DIV / PCW)",
+    "value": "0x00000000"
+  },
+  "0xA2090088": {
+    "name": "MIPI_LCDDS1  (PCW_NCPO)",
+    "value": "0x00000234"
+  },
+  "0xA209008C": {
+    "name": "MIPI_LCDDS2",
+    "value": "0x0000005D"
+  },
+  "0xA04A0000": {
+    "name": "DSI_START        (b0 START)",
+    "value": "0x00000000"
+  },
+  "0xA04A0004": {
+    "name": "DSI_STATUS",
+    "value": "0x00000000"
+  },
+  "0xA04A0010": {
+    "name": "DSI_COM_CON",
+    "value": "0x00000000"
+  },
+  "0xA04A0014": {
+    "name": "DSI_MODE_CON     (SLEEP_MODE)",
+    "value": "0x00000000"
+  },
+  "0xA04A0018": {
+    "name": "DSI_TXRX_CON     (EXT_TE_EN b9, HSTX_CKLP_EN)",
+    "value": "0x00000000"
+  },
+  "0xA04A001C": {
+    "name": "DSI_PSCON",
+    "value": "0x00000000"
+  },
+  "0xA04A0020": {
+    "name": "DSI_VSA_NL",
+    "value": "0x00000000"
+  },
+  "0xA04A0024": {
+    "name": "DSI_VBP_NL",
+    "value": "0x00000000"
+  },
+  "0xA04A0028": {
+    "name": "DSI_VFP_NL",
+    "value": "0x00000000"
+  },
+  "0xA04A002C": {
+    "name": "DSI_VACT_NL",
+    "value": "0x00000000"
+  },
+  "0xA04A0030": {
+    "name": "DSI_LFR_CON",
+    "value": "0x00000000"
+  },
+  "0xA04A0050": {
+    "name": "DSI_HSA_WC",
+    "value": "0x00000000"
+  },
+  "0xA04A0054": {
+    "name": "DSI_HBP_WC",
+    "value": "0x00000000"
+  },
+  "0xA04A0058": {
+    "name": "DSI_HFP_WC",
+    "value": "0x00000000"
+  },
+  "0xA04A005C": {
+    "name": "DSI_BLLP_WC",
+    "value": "0x00000000"
+  },
+  "0xA04A0060": {
+    "name": "DSI_CMDQ_CON",
+    "value": "0x00000000"
+  },
+  "0xA04A0064": {
+    "name": "DSI_HSTX_CKLP_WC",
+    "value": "0x00000000"
+  },
+  "0xA04A00A0": {
+    "name": "DSI_TIME_CON0",
+    "value": "0x00000000"
+  },
+  "0xA04A00A4": {
+    "name": "DSI_TIME_CON1",
+    "value": "0x00000000"
+  },
+  "0xA04A0100": {
+    "name": "DSI_PHY_LCPAT",
+    "value": "0x00000000"
+  },
+  "0xA04A0104": {
+    "name": "DSI_PHY_LCCON  (CK_ZERO b0)",
+    "value": "0x00000000"
+  },
+  "0xA04A0108": {
+    "name": "DSI_PHY_LD0CON (L0_ULPM_EN b4)",
+    "value": "0x00000000"
+  },
+  "0xA04A0148": {
+    "name": "DSI_STATE_DBG0 (DPHY_CTL_STATE_C b0..8)",
+    "value": "0x00000000"
+  },
+  "0xA04A014C": {
+    "name": "DSI_STATE_DBG1",
+    "value": "0x00000000"
+  },
+  "0xA0480010": {
+    "name": "MMSYS_0xA0480010 (数据通路 b0)",
+    "value": "0x00000000"
+  },
+  "0xA0450000": {
+    "name": "LCD_START",
+    "value": "0x00000000"
+  },
+  "0xA0450030": {
+    "name": "LCD_TECON",
+    "value": "0x00000000"
+  }
+}

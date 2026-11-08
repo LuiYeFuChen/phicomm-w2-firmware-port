@@ -38,10 +38,16 @@ typedef struct {
     uint8_t  day;              /* 1-31 */
     uint8_t  month;            /* 1-12 */
     uint16_t year;
-    uint8_t  weekday;          /* 1=周一 ... 7=周日 */
+    uint8_t  weekday;          /* **0=周日, 1=周一 … 6=周六**（与 w2_datetime_t 一致） */
     uint32_t steps;            /* 步数 */
     uint8_t  heart_rate;       /* 心率 bpm，0=无效 */
-    uint8_t  battery;          /* 电量 0-100 */
+    uint8_t  battery;          /* 电量 0-100；**仅在 battery_valid 为真时有意义** */
+    /* 电量是否已知。
+     *
+     * 没有这一位的话，"0%" 同时表示"没电"和"还没读到"，表盘只能瞎猜。这正是
+     * 之前那条假象链的来源：初值 100% → 首采失败 → 永久 0%。现在未知就是
+     * 未知，表盘显示 "--%"。 */
+    bool     battery_valid;
     bool     is_charging;
     bool     ble_connected;
     /* GNSS（开源 NMEA 解析，无需联发科 NDA 中间件） */
@@ -57,13 +63,31 @@ void w2_watchface_set_state(const w2_watch_state_t *s);
 
 /* 表盘注册与切换 */
 typedef enum {
-    W2_WATCHFACE_DIGITAL = 0,  /* 数字表盘（默认） */
+    W2_WATCHFACE_ANALOG = 0,   /* 官方指针表盘（原厂 wpanel/2 = a1_1，默认） */
+    W2_WATCHFACE_DIGITAL,      /* 数字表盘（官方位图 + 文字叠加） */
     W2_WATCHFACE_SPORT,        /* 运动表盘 */
     W2_WATCHFACE_COUNT
 } w2_watchface_id_t;
 
 const w2_watchface_t *w2_watchface_get(w2_watchface_id_t id);
 int  w2_watchface_switch(w2_watchface_id_t id);   /* 0=成功 */
+
+/* 切到**下一张**表盘（循环 (cur+1) % W2_WATCHFACE_COUNT）。
+ * 这是按键"短按换表盘"的唯一入口 —— 之前 main.c 调的是
+ * w2_digital_face_next()，而数字表盘开机从未 init，那个函数第一句就
+ * `if (scr == NULL) return;`，所以短按一直没反应。 */
+void w2_watchface_next(void);
+
+/* 当前表盘 id（切换后可用于显示/调试） */
+w2_watchface_id_t w2_watchface_current(void);
+
+/* ---- 堆快照（每次切换用 lv_mem_monitor() 采一次）----
+ * LVGL 堆固定 64KB，表盘 init/deinit 不对称就会泄漏。反复切换电源键，用
+ * 调试器看 w2_watchface_heap_free() 是否稳定回到同一量级即可判定。
+ * 开机自检报告（W2_BOOT_REPORT）也会把这两个值写进 word49/word50。 */
+uint32_t w2_watchface_heap_free(void);      /* 最近一次切换后的空闲字节数 */
+uint8_t  w2_watchface_heap_used_pct(void);  /* 最近一次切换后的占用率（%） */
+uint32_t w2_watchface_switch_count(void);   /* 累计切换次数 */
 
 /* 表盘系统的启动与周期驱动（由 main.c 的主循环调用） */
 void w2_watchface_init(void);      /* 创建并加载默认表盘 */
