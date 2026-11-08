@@ -12,11 +12,14 @@
 
 > ### ⚠️ 两条必须遵守的前提（先读这两条再读正文）
 >
-> **① `docs/显示问题结论.md` 里「唯一根因 = `W2_LCD_OUTPUT_FMT` 传 `0x20` / RGB888」的结论已经过期，不要回退。**
-> 代码现状是 `W2_LCD_OUTPUT_FMT = 0x50`（`LCM_16BIT_16_BPP_RGB565_1`，`hal/drivers/w2_lcd_nt35350.c:60`），
-> 并在首次送显前补发 `DCS 0x3A ← 0x05`（16bpp，`:454`）与它配对。改回 `0x20`（24bpp）会与 LVGL 的
-> RGB565 缓冲不匹配，导致颜色错位或需要额外转换。唯一真正的约束只有一条：**格式码必须落在 bit5..3**
-> （SDK 解码方式是 `(value & 0x38) >> 3`）。
+> **① 关于 `W2_LCD_OUTPUT_FMT`：`docs/显示问题结论.md` 里「唯一根因 = 传 `0x20` / RGB888」已过期。**
+> 但**本文 2026-11-08 初版里「改回 0x20 会与 RGB565 不匹配、不要回退」的判断同样已被真机推翻**：
+> 官方就是 RGB565 图层 + 24bpp 输出，565→888 由 LCD 硬件完成。
+> **当前默认（`Makefile` 的 `W2_LCD_OFFICIAL_24BPP ?= 1`）已回到官方 24bpp**：
+> 输出 `0x20` + 补发 `DCS 0x3A ← 0x09`，2026-11-09 真机颜色正常且整帧 1119ms→82ms。
+> `=0` 才回退到旧的 16bpp `0x50` + `0x3A=0x05` + CPU 逐像素交换方案。
+> 唯一真正的约束只有一条：**格式码必须落在 bit5..3**（SDK 解码 `(value & 0x38) >> 3`）。
+> 详见正文 0.1 后的复核说明与 commit `4a1af3b`。
 >
 > **② `make sim`（PC 仿真）在本机不可用**：PATH 里只有 `arm-none-eabi-*`，没有主机 gcc/cc/clang，
 > 实测报 `CreateProcess(NULL, gcc ...) failed / make (e=2)`，`build/w2_sim.exe` 不存在。
@@ -28,7 +31,16 @@
 
 | # | 常见说法 | 实测 / 实据 | 影响 |
 |---|---|---|---|
-| 0.1 | 「`W2_LCD_OUTPUT_FMT` 必须传 `0x20`」 | **代码现在传的是 `0x50`**：`hal/drivers/w2_lcd_nt35350.c:60` → `#define W2_LCD_OUTPUT_FMT 0x50 /* LCM_16BIT_16_BPP_RGB565_1 */`，且送显前补发 `DCS 0x3A ← 0x05`（`:454`，注释说明「原厂发 0x09=24bpp，我们改 16bpp」）。`docs/显示问题结论.md` 的「唯一根因=0x20/RGB888」**已过期**，别让工程师照文档改回 0x20——改回去会与 LVGL 的 RGB565 缓冲不匹配（要做转换或颜色错位）。真正的约束只有一条：**格式码必须在 bit5..3**（`(v&0x38)>>3`）。 | 高：照文档回退会把已通的显示改坏 |
+| 0.1 | 「`W2_LCD_OUTPUT_FMT` 必须传 `0x20`」 | **代码当时传的是 `0x50`**：`hal/drivers/w2_lcd_nt35350.c:60` → `#define W2_LCD_OUTPUT_FMT 0x50 /* LCM_16BIT_16_BPP_RGB565_1 */`，且送显前补发 `DCS 0x3A ← 0x05`（`:454`）。`docs/显示问题结论.md` 的「唯一根因=0x20/RGB888」**已过期**，别照文档回退。真正的约束只有一条：**格式码必须在 bit5..3**（`(v&0x38)>>3`）。 | 高：照文档回退会把已通的显示改坏 |
+
+> ### ⚠️ 2026-11-09 复核：上表 0.1 里「改回 0x20 会与 LVGL 的 RGB565 缓冲不匹配」这句 **是错的**，已划掉。
+>
+> 官方 `apps/display_drawing_image/src/display_demo.c:100/110` 就是 **RGB565 图层输入 + 24bpp RGB888 输出**，
+> 565→888 由 LCD 硬件引擎完成，CPU 不碰像素。当年「24bpp 整屏绿色 + 随机杂块」的真正原因是
+> **没补发原厂 `0x093A1500`（`DCS 0x3A<-0x09`）**，面板仍停在初始化序列的 18bpp，字节自然错位。
+> 补回 0x09 后真机颜色完全正常（蓝色刻度 / 白色数字 / 绿色电量），且整帧从 1119ms 降到 82ms。
+> 现由 `Makefile` 的 `W2_LCD_OFFICIAL_24BPP ?= 1` 统一控制，`=0` 可一键回退到 16bpp 旧方案。
+> 详见 commit `4a1af3b` 与 `docs/首次刷机验证操作手册.md`。
 | 0.2 | 「`make sim` PC 仿真」 | **本机跑不通**。实测 `make sim` 报 `CreateProcess(NULL, gcc ...) failed / make (e=2)`——PATH 里只有 `arm-none-eabi-*`，**没有主机 gcc/cc/clang**（`which gcc cc clang tcc` 全空）。`build/w2_sim.exe` 不存在。 | 高：**仿真不能作为验收通道**，验收只能上真机（或先装 MinGW-w64） |
 | 0.3 | 「`-DW2_NO_SLEEP_MANAGER -DW2_LCD_NO_IRQ` 说明有些东西被刻意关掉」 | 宏**是有作用的**，但作用点在 **SDK 侧**：`third_party/linkit_sdk/driver/chip/mt2523/src/hal_display_lcd.c:118`（`hal_nvic_set_priority`）、`:126`（`hal_nvic_enable_irq`）、`:131`（`hal_sleep_manager_set_sleep_handle`）。要强调的是：它们**只是让 LCD 不注册睡眠句柄**；`hal_sleep_manager_init()` 全工程从未调用（`main.c` 全文无此符号），所以本固件**根本没有睡眠/唤醒能力**，与这两个宏无关。 | 中：别误以为「已经处理了低功耗」 |
 | 0.4 | 「按键短按切换表盘」 | **目前是 no-op**。默认表盘是指针表盘（`apps/watchface/w2_watchface.c:72` 加载 `W2_WATCHFACE_ANALOG`），而短按走的是 `main.c:480 w2_digital_face_next()`，其第一句 `if (scr == NULL) return;`（`watchface_digital.c:212-214`），digital 表盘从未 init → `scr==NULL` → 直接返回。真正能换表盘的 `w2_watchface_switch()`（`w2_watchface.c:40`）**零调用者**（全仓 grep 只有定义与头文件）。 | 高：MVP 的「短按切换表盘」等于没做 |
