@@ -18,10 +18,10 @@
 #include "lvgl/lvgl.h"
 
 #ifdef W2_USB_LOG
-#include "hal_nvic.h"       /* hal_nvic_init：USB 中断前置条件 */
 #include "usb.h"            /* DEVSTATE_CONFIG / USB_Get_Device_State */
 extern bool usb_init(void);
 extern void usb_hisr(void);
+extern void w2_usb_cmd_poll(void);
 #endif
 
 #ifdef W2_CLOCK_INIT
@@ -1129,9 +1129,10 @@ void w2_app_main(void)
         w2_dbg_feed();
 
 #ifdef W2_USB_LOG
-        /* 无 RTOS：中断万一没挂上，靠主循环轮询维持 USB 枚举与 CDC 收发。
-         * usb_hisr() 自带"读并清"，没有事件时是极短的寄存器读，不阻塞。 */
         usb_hisr();
+        /* 检测 PC 端的复位脉冲：DTR 保持 600ms 再拉低 → 软件复位进 BROM。
+         * 这样我（或脚本）可以让设备自己重启，不用人工拔插。 */
+        w2_usb_cmd_poll();
 #endif
 
         uint32_t now = w2_hal_millis();

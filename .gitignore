@@ -28,3 +28,7 @@ desktop.ini
 /w2tc/
 /w2tc-arm/
 *.log
+
+# Python 缓存（PC 侧工具产生）
+*.pyc
+__pycache__/

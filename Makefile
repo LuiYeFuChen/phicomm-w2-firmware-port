@@ -276,6 +276,7 @@ SDK_LDSCRIPT = $(SDK_PATH)/driver/CMSIS/Device/MTK/mt2523/linkerscript/gcc/defau
 SDK_LIBDIR   = $(SDK_PATH)/prebuilt/middleware/MTK/bluetooth/lib
 
 ARM_PORT = port/linkit/w2_port_linkit.c \
+           port/linkit/w2_usb_cmd.c \
            port/linkit/w2_gnss_port.c \
            port/linkit/w2_audio_port.c \
            port/linkit/w2_entry.c \
