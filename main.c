@@ -698,14 +698,31 @@ uint32_t w2_stat_lv_free(void)
 /* ---- 熄屏 / 唤醒（伪睡眠，W2_SLEEP_ENABLE 时启用）----
  * 无操作超时 -> 背光 0 + 停 LVGL 定时器（面板靠自身刷新保持画面）；
  * 任意按键 -> 恢复背光 + 重启定时器 + 触发一次重绘。
- * 真 halt_sleep_manager 深度睡眠风险高，先做这版稳的。 */
+ * 真 halt_sleep_manager 深度睡眠风险高，先做这版稳的。
+ * 唤醒安全性：按键经 w2_btn_poll() 主循环轮询（不依赖 LVGL 定时器），
+ * 熄屏时主循环照跑，所以按键回调仍会触发，唤醒路径不会被一起停掉。 */
 #ifdef W2_SLEEP_ENABLE
 #ifndef W2_SLEEP_TIMEOUT_MS
 #define W2_SLEEP_TIMEOUT_MS 10000u   /* 无操作 10s 后熄屏 */
 #endif
+/* W2_LCD_BL_DEFAULT 在 w2_lcd_nt35350.c 内部定义，main.c 看不到；
+ * 这里按 w2_app_main() 开机亮度（60）补一份，唤醒恢复用同一亮度。 */
+#ifndef W2_LCD_BL_DEFAULT
+#define W2_LCD_BL_DEFAULT 60
+#endif
 static uint32_t s_last_act_ms;
 static uint8_t  s_sleeping;
 #endif
+
+/* STAT? 查询熄屏状态：W2_SLEEP_ENABLE 未开时恒 0（w2_usb_cmd.c 调用） */
+uint32_t w2_stat_sleeping(void)
+{
+#ifdef W2_SLEEP_ENABLE
+    return (uint32_t)s_sleeping;
+#else
+    return 0u;
+#endif
+}
 
 static void on_power_key(w2_btn_event_t ev, uint32_t held_ms) __attribute__((unused));
 #ifdef W2_BTN_DIAG

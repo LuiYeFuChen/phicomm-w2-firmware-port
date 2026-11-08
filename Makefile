@@ -176,6 +176,15 @@ ifeq ($(W2_USB_LOG),1)
 ARM_CFLAGS += -DW2_USB_LOG
 endif
 
+# 【熄屏/唤醒】W2_SLEEP_ENABLE ?= 1
+# 无操作 10s 熄屏（背光 0 + 停 LVGL 定时器，面板自刷新保持画面），
+# 任意按键唤醒（按键经 w2_btn_poll() 主循环轮询，熄屏时仍可触发）。
+# STAT? 回读里的 slp= 字段可远程确认熄屏态。关掉：make W2_SLEEP_ENABLE=0
+W2_SLEEP_ENABLE ?= 1
+ifeq ($(W2_SLEEP_ENABLE),1)
+ARM_CFLAGS += -DW2_SLEEP_ENABLE
+endif
+
 # ---- 诊断开关（默认全关，需要时再逐条打开） ----
 # W2_BOOT_REPORT  —— 开机自检报告：写 flash（0x08380000 起）记录构建指纹、
 #                    各外设 init 结果、I2C 扫描位图、PMU 快照、LVGL 单次 flush

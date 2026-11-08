@@ -51,6 +51,7 @@ extern UsbAcm_Struct g_UsbACM;
 extern uint32_t w2_stat_flush_ms(void);
 extern uint32_t w2_stat_flush_ms_max(void);
 extern uint32_t w2_stat_lv_free(void);
+extern uint32_t w2_stat_sleeping(void);   /* 熄屏态（W2_SLEEP_ENABLE 未开恒 0） */
 
 #define W2_CMD_DTR_BIT       0x01u
 #define W2_CMD_DTR_HOLD_MS   600u    /* DTR 高电平最短持续时间 */
@@ -325,6 +326,8 @@ static void send_stat(void)
     put_u32(line, &i, w2_stat_flush_ms_max());
     put_str(line, &i, " lvfree=");
     put_u32(line, &i, w2_stat_lv_free());
+    put_str(line, &i, " slp=");
+    put_u32(line, &i, w2_stat_sleeping());
     put_str(line, &i, "\r\n");
     line[i] = '\0';
     w2_cdc_send(line);
