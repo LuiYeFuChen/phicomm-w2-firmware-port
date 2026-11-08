@@ -7,7 +7,9 @@ from serial.tools import list_ports
 from brom_dump import Link, handshake, find_new_port, read32
 
 ADDR = 0x08380000
-LEN = 64 * 4
+# 报告 68 个 word：word63=实际主频(kHz) word64=dvfs 返回码 word67=结束标记
+# （旧版是 64 个 word、END 在 word63；固件把 word63 让给主频后 END 后移）
+LEN = 68 * 4
 MAGIC = 0x57325250
 END = 0x454E4421
 W_EXPECT_WC = 320 * 3          # 320 像素 × RGB888 3 字节 = 960
@@ -75,7 +77,7 @@ def main():
         print("读取失败: %s" % note)
         return 1
 
-    w = struct.unpack('<64I', data[:LEN])
+    w = struct.unpack('<68I', data[:LEN])
     if w[0] != MAGIC:
         print("报告魔数不符: 0x%08X（该扇区可能还没被写过）" % w[0])
         return 2
@@ -84,7 +86,13 @@ def main():
     print("  构建指纹(build id)  = 0x%08X" % w[2])
     print("  启动次数            = %d" % w[1])
     print("  执行到第几步        = %d / 6" % w[3])
-    print("  SystemCoreClock     = %u Hz (%u MHz)" % (w[4], w[4] // 1000000))
+    print("  SystemCoreClock     = %u Hz (%u MHz)  ← 本工程恒 0，不作主频判据" % (w[4], w[4] // 1000000))
+    print("  实际主频(word63)     = %u kHz (%u MHz)  %s"
+          % (w[63], w[63] // 1000,
+             "← 208MHz 正常" if w[63] == 208000 else
+             ("← 停在 26MHz 默认档，升频没生效！" if w[63] == 26000 else "← 需人工判读")))
+    dvfs_rc = struct.unpack('<i', struct.pack('<I', w[64]))[0]
+    print("  dvfs 升频返回码(64) = %d %s" % (dvfs_rc, "(OK)" if dvfs_rc == 0 else "(非 0：升频失败)"))
     print("  ---------------- 引脚表 ----------------")
     print("  已套用引脚数        = %d / 49%s"
           % (w[16], "  ← 全表生效" if w[16] == 49 else "  ← 有引脚没配上！"))
@@ -155,7 +163,7 @@ def main():
                   % W_EXPECT_WC)
         else:
             print("  ★ 结论：包大小非预期（期望 %d）" % W_EXPECT_WC)
-    print("  结束标记            = %s" % ("OK" if w[63] == END else "异常 0x%08X" % w[63]))
+    print("  结束标记(word67)     = %s" % ("OK" if w[67] == END else "异常 0x%08X" % w[67]))
     print("==============================================")
 
     dump_pmu_diff(pmu_raw)

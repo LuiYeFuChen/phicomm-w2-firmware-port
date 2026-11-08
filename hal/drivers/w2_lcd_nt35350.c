@@ -18,6 +18,7 @@
 #include "hal_display_dsi.h"
 #include "hal_display_lcd_internal.h"   /* LCD_IS_RUNNING：等 DMA 搬完 */
 #include "hal_display_dsi_internal.h"   /* lcd_dsi_register_ptr / ULPM 字段 */
+#include <string.h>                     /* memset：圆外整段涂黑 */
 
 /* 2026-11-08：flush 分段计时（诊断 690ms/帧 到底花在哪）。
  * 用 w2_hal_millis()（32K GPT，可靠时基），不依赖可能不走字的 1M 端口。
@@ -65,8 +66,42 @@ extern volatile LCD_DSI_REGISTER_T *lcd_dsi_register_ptr;
  * display_lcd_init()，全局 lcd_config.main_lcd_output_format 没被赋值，
  * 后面 hal_display_lcd_config_roi() 用 0 覆盖了 FORMAT。现在走 hal_ 外壳，
  * 该全局会被正确设置，0x20 能一路带到寄存器。 */
-#define W2_LCD_OUTPUT_FMT   0x50    /* LCM_16BIT_16_BPP_RGB565_1：(0x50 & 0x38) >> 3 = 2 = RGB565
+/* ==================================================================
+ * 【显示管线方案总开关】由 Makefile 的 W2_LCD_OFFICIAL_24BPP ?= 1 统一驱动。
+ * 一组开关同时决定四个量，默认走官方新方案，回退只需一条 make 命令：
+ *
+ *   W2_LCD_OUTPUT_FMT   —— 输出格式码（必须落在 bit5..3，见上面 :48-68 的解码说明）
+ *   W2_LCD_DCS_3A_VALUE —— 首次送显前补发的 DCS 0x3A 命令字
+ *   W2_LCD_SWAP_RG      —— CPU 逐像素 R/G 交换分支是否编入
+ *   W2_LCD_CPU_PIXFIX   —— w2_lcd_flush() 是否调用 lcd_pixels_fix()（默认不定义）
+ *
+ *  =1（默认，本轮改法）：官方 24bpp 方案
+ *      RGB565 图层输入 + 24bpp RGB888 输出，565→888 由 LCD 硬件引擎完成，
+ *      CPU 不碰像素。对照 SDK 例程
+ *      apps/display_drawing_image/src/display_demo.c:100/110 ——
+ *      roi.main_lcd_output = lcm_setting.main_lcd_output（24bpp），
+ *      layer.color_format  = HAL_DISPLAY_LCD_LAYER_COLOR_RGB565。
+ *      输出 0x20、DCS 0x3A<-0x09、SWAP_RG=0、不调用 lcd_pixels_fix()。
+ *  =0（回退）：改之前可用的 16bpp + SWAP 方案
+ *      输出 0x50、DCS 0x3A<-0x05、SWAP_RG=1、调用 lcd_pixels_fix()。
+ *
+ * 为什么默认换回 24bpp：真机分段计时 word56/57/58 显示 430ms/帧 全耗在
+ * lcd_pixels_fix() —— 102400 个 .noncached_zidata 像素逐点圆裁剪 + R/G 交换。
+ * 圆外区域物理上被钢圈遮住、roi 背景已是 0x0000、full_refresh=1 每帧整屏
+ * 重画不会残留，这个 CPU 循环本来就不该存在；R/G 反相改由输出格式与面板
+ * 0x3A 保持一致来解决。旧代码一概不删，全部用宏隔离，回退命令见 Makefile。
+ * ================================================================== */
+#if !defined(W2_LCD_OFFICIAL_24BPP)
+#define W2_LCD_OFFICIAL_24BPP 1     /* 脱离 Makefile 单独预处理时的兜底：默认新方案 */
+#endif
+
+#if W2_LCD_OFFICIAL_24BPP
+#define W2_LCD_OUTPUT_FMT   0x20u  /* LCM_8BIT_24_BPP_RGB888_1：(0x20 & 0x38)>>3 = 4 */
+#define W2_LCD_DCS_3A_VALUE 0x093A1500u  /* DCS 0x3A <- 0x09（24bpp），原厂值 */
+#else
+#define W2_LCD_OUTPUT_FMT   0x50u  /* LCM_16BIT_16_BPP_RGB565_1：(0x50 & 0x38)>>3 = 2 = RGB565
                                      *
+                                     * 以下是 16bpp 回退分支的历史背景（原注释原样保留）：
                                      * 为什么从 24bpp 改回 16bpp：
                                      * 图层给的是 RGB565（每像素 2 字节），而输出设成 24bpp 时
                                      * 实测面板显示的是"整屏绿色 + 随机杂块"。把 LVGL 的紫色
@@ -75,6 +110,23 @@ extern volatile LCD_DSI_REGISTER_T *lcd_dsi_register_ptr;
                                      * 也就是说引擎没有在 565→888 之间做转换，而是按输出位深
                                      * 直接消费源字节。统一成 16bpp 后三方（图层 / 输出 / 面板
                                      * 0x3A）全部一致，也顺带把 DSI 数据量减半。 */
+#define W2_LCD_DCS_3A_VALUE 0x053A1500u  /* DCS 0x3A <- 0x05（16bpp） */
+#endif
+
+/* W2_LCD_SWAP_RG 由 Makefile 显式传入（新方案 0 / 回退 1）。
+ * 这里只做「脱离 Makefile 单独预处理本文件」时的兜底，避免行为漂移；
+ * 下方 :1259 那组 #ifndef 是更早期的就地兜底，顶部一旦定义它就不再生效。 */
+#if !defined(W2_LCD_SWAP_RG)
+#if W2_LCD_OFFICIAL_24BPP
+#define W2_LCD_SWAP_RG 0
+#else
+#define W2_LCD_SWAP_RG 1
+#endif
+#endif
+
+/* W2_LCD_CPU_PIXFIX 默认【不定义】：w2_lcd_flush() 里那句 lcd_pixels_fix()
+ * 被 #if defined(...) && ... 剪掉，但 t0/t1 分段计时保留，word56 应归零。
+ * 只有 Makefile 的回退分支（W2_LCD_OFFICIAL_24BPP=0）才传 =1。 */
 
 /* 原厂上电默认亮度就是 30（0x080C46C0: movs r0,#30） */
 #define W2_LCD_BL_DEFAULT   30
@@ -363,26 +415,49 @@ uint32_t w2_lcd_dcs_fail_count(void)
     return s_dcs_fail;
 }
 
+/* 2026-11-08：命令队列等待的"自适应上限"。
+ * 默认 W2_CMDQ_POLL_MAX(20000)。每帧 CASET/RASET 各调一次，每次两个等待
+ * = 4 × 20000 次外设读，实测正是 DSI 段 353ms 的来源。
+ * 若连续 3 次等到上限（标志根本不工作），把上限降到 500 并持续沿用：
+ * 命令照发、RACK 应答照做，只是不再为等不到的标志空转。
+ * 不降到 0 是刻意的——保留一点点间隔，避免两条 DCS 在 CMDQ 里叠在一起。 */
+static uint32_t s_q_guard = W2_CMDQ_POLL_MAX;
+volatile uint32_t g_dsi_q_guard = W2_CMDQ_POLL_MAX;
+
 static bool nt35350_send_queue(uint32_t *d, uint8_t n)
 {
     uint32_t guard;
     uint8_t  i;
     bool     ok;
-    /* ① 等引擎空闲 */
-    guard = W2_CMDQ_POLL_MAX;
-    while (guard-- && lcd_dsi_register_ptr->LCD_DSI_INTSTA_REGISTER.field.DSI_BUSY) {
-        /* 自旋 */
+    bool     timed_out;
+    static uint8_t s_q_fail_run;
+
+    /* ① 等引擎空闲。
+     * 注意：原来写的是 while (guard-- && ...)，跑满时 guard 会无符号下溢成
+     * 0xFFFFFFFF，后面 ok = (guard != 0) 恒为真 —— s_dcs_fail 永远不涨，
+     * 诊断字段形同虚设。现在改成显式计数 + 独立 timed_out 标志。 */
+    guard     = s_q_guard;
+    timed_out = true;
+    while (guard > 0u) {
+        if (lcd_dsi_register_ptr->LCD_DSI_INTSTA_REGISTER.field.DSI_BUSY == 0) {
+            timed_out = false;
+            break;
+        }
+        guard--;
     }
 
     hal_display_dsi_set_command_queue(d, n, false);       /* 不阻塞 */
 
     /* ② 等完成位 */
-    guard = W2_CMDQ_POLL_MAX;
-    while (guard-- &&
-           lcd_dsi_register_ptr->LCD_DSI_INTSTA_REGISTER.field.CMD_DONE_INT_FLAG == 0) {
-        /* 自旋 */
+    guard = s_q_guard;
+    ok = false;
+    while (guard > 0u) {
+        if (lcd_dsi_register_ptr->LCD_DSI_INTSTA_REGISTER.field.CMD_DONE_INT_FLAG != 0) {
+            ok = true;
+            break;
+        }
+        guard--;
     }
-    ok = (guard != 0u);
     if (!ok) {
         s_dcs_fail++;
     }
@@ -394,6 +469,18 @@ static bool nt35350_send_queue(uint32_t *d, uint8_t n)
         if (lcd_dsi_register_ptr->LCD_DSI_INTSTA_REGISTER.field.DSI_BUSY == 0) {
             break;
         }
+    }
+
+    /* 自适应：两个等待都跑满过才算一次"这路不通"，连续 3 次后降上限。
+     * 只要有一次正常等到就清零，避免偶发卡顿被误判。 */
+    if (timed_out && !ok) {
+        if (s_q_fail_run < 0xFFu) { s_q_fail_run++; }
+        if (s_q_fail_run >= 3u && s_q_guard > 500u) {
+            s_q_guard = 500u;
+            g_dsi_q_guard = 500u;
+        }
+    } else {
+        s_q_fail_run = 0u;
     }
 
     return ok;
@@ -462,9 +549,14 @@ static bool nt35350_send_mem_write(void)
             nt35350_send(0x10FF1500);
             nt35350_send(0x10BB1500);
             /* 原厂这里发 0x09（24bpp），与它自己的 24bpp 输出配套。
-             * 我们把输出改成 16bpp RGB565，所以这里必须发 0x05，
-             * 否则面板按 24bpp 收、主机按 16bpp 发，颜色会整体错位。 */
-            nt35350_send(0x053A1500);
+             * 送显格式必须与 W2_LCD_OUTPUT_FMT 一致，否则面板按另一种位深
+             * 收、主机按这种位深发，颜色会整体错位。命令字由顶部的
+             * 【显示管线方案总开关】统一给出：
+             *   新方案 0x093A1500（DCS 0x3A <- 0x09 / 24bpp，原厂值）
+             *   回退   0x053A1500（DCS 0x3A <- 0x05 / 16bpp）
+             * 注意：初始化序列里的 0x063A1500（0x3A <- 0x06）保持原样，
+             * 那是原厂 8 条上电序列的第 4 条，不能改。 */
+            nt35350_send(W2_LCD_DCS_3A_VALUE);
         }
     }
 
@@ -1219,48 +1311,141 @@ void w2_lcd_backlight_isink(bool enable)
 /* 成因在控制器/面板的 6 位通道映射上：红(63,0,0) 出来是 (0,63,0)。     */
 /* 这里就在送显前做一次 6 位精度的交换，代价是红通道少 1 位，肉眼无感。  */
 /* 定义 W2_LCD_SWAP_RG 为 0 可以随时关掉。                             */
+/* 现在它由 Makefile + 顶部【显示管线方案总开关】统一给出：新方案 0
+ * （交换分支不编入）、回退 1。下面这三条 #ifndef 是早期就地兜底，
+ * 保留不删；顶部一旦定义过 W2_LCD_SWAP_RG，这里就不会再把它改回 1。 */
 /* ------------------------------------------------------------------ */
 #ifndef W2_LCD_SWAP_RG
 #define W2_LCD_SWAP_RG 1
 #endif
 
+/* 每行可见区间（屏幕全局 x 坐标），开机算一次。
+ * 原来对 102400 个像素逐个算 dx*dx+dy*dy 判断是否在圆内，实测吃掉 359ms；
+ * 而圆的边界对每一行只取决于 y，完全可以在开机时预算好。
+ * s_clip_l > s_clip_r 表示该行整行不可见（圆外或超过底部截断线）。 */
+static int16_t s_clip_l[W2_LCD_HEIGHT];
+static int16_t s_clip_r[W2_LCD_HEIGHT];
+static bool    s_clip_ready;
+
+static void lcd_clip_precompute(void)
+{
+    int y;
+
+    for (y = 0; y < W2_LCD_HEIGHT; y++) {
+        int32_t dy  = (int32_t)y - W2_VISIBLE_CY;
+        int32_t rem = (int32_t)W2_VISIBLE_R * W2_VISIBLE_R - dy * dy;
+        int32_t dx  = 0;
+
+        if (rem < 0 || y > W2_VISIBLE_BOTTOM) {
+            s_clip_l[y] = 1;
+            s_clip_r[y] = 0;                 /* 整行涂黑 */
+            continue;
+        }
+        /* floor(sqrt(rem))：增量法，只在开机跑一次，代价可忽略。
+         * 原判断是 dx*dx + dy*dy > R*R 才涂黑，即 |dx| <= floor(sqrt(rem))
+         * 的闭区间内可见，边界行为与原实现逐像素比较完全一致。 */
+        while ((dx + 1) * (dx + 1) <= rem) {
+            dx++;
+        }
+        s_clip_l[y] = (int16_t)(W2_VISIBLE_CX - dx);
+        s_clip_r[y] = (int16_t)(W2_VISIBLE_CX + dx);
+    }
+    s_clip_ready = true;
+}
+
+/* 与原来的 6 位精度 R/G 互换逐位等价，但用 4 次位运算代替
+ * 5 次取值 + 3 次移位 + 2 次拼装。推导（v = RRRRR GGGGGG BBBBB）：
+ *   (g6>>1)<<11 == (v<<5) & 0xF800
+ *   r6<<5       == ((v>>5)&0x07C0) | ((v>>10)&0x0020)
+ *   b5          == v & 0x001F
+ * 已用穷举 65536 个 RGB565 值验证等价。 */
+static inline uint16_t lcd_swap_rg16(uint16_t v)
+{
+    return (uint16_t)(((v << 5) & 0xF800u) |
+                      ((v >> 5) & 0x07C0u) |
+                      ((v >> 10) & 0x0020u) |
+                      (v & 0x001Fu));
+}
+
+/* 默认构建里本函数不被调用（见 w2_lcd_flush 的 W2_LCD_CPU_PIXFIX 门控），
+ * 加 unused 属性避免 -Wall/-Wextra 下的 -Wunused-function 警告。函数体
+ * 完整保留，回退时定义 W2_LCD_CPU_PIXFIX=1 即可原样启用。 */
+static void lcd_pixels_fix(uint16_t *p, uint16_t x0, uint16_t y0,
+                           uint16_t w, uint16_t h) __attribute__((unused));
 static void lcd_pixels_fix(uint16_t *p, uint16_t x0, uint16_t y0, uint16_t w, uint16_t h)
 {
-    uint32_t i, j;
-    uint16_t v, r5, g6, b5, r6;
-    int32_t  dx, dy2, dx0;
-    int      y_cut;
+    uint32_t j;
 
-    /* 2026-11-08：把"每行不变"的量提出内循环。
-     * 原来每个像素都算 dy*dy、j*w、y>BOTTOM 判断，102400 次全在做重复功；
-     * 现在每行算一次，内循环用行指针 + 递增 dx。语义完全不变，只是少算。 */
+    if (!s_clip_ready) {
+        lcd_clip_precompute();
+    }
+
     for (j = 0; j < h; j++) {
         uint16_t *row = p + (uint32_t)j * w;
-        int32_t dy = (int32_t)y0 + (int32_t)j - W2_VISIBLE_CY;
+        int32_t  gy  = (int32_t)y0 + (int32_t)j;
+        int32_t  lo, hi;              /* i 只在下面的 SWAP_RG 分支里用，随分支一起声明 */
+        uint32_t nbytes = (uint32_t)w * 2u;
 
-        dy2   = dy * dy;
-        dx0   = (int32_t)x0 - W2_VISIBLE_CX;
-        y_cut = ((int32_t)y0 + (int32_t)j > W2_VISIBLE_BOTTOM);
-
-        for (i = 0; i < w; i++) {
-            dx = dx0 + (int32_t)i;
-
-            /* 圆形裁剪 + 底部截断：可见区之外一律涂黑，
-             * 避免把内容画到钢圈/壳体底下（这就是"底部显示不全"的根源）。 */
-            if (y_cut || ((dx * dx + dy2) > (W2_VISIBLE_R * W2_VISIBLE_R))) {
-                row[i] = 0x0000u;
-                continue;
-            }
-#if W2_LCD_SWAP_RG
-            v  = row[i];
-            r5 = (uint16_t)((v >> 11) & 0x1Fu);
-            g6 = (uint16_t)((v >> 5) & 0x3Fu);
-            b5 = (uint16_t)(v & 0x1Fu);
-            r6 = (uint16_t)((r5 << 1) | (r5 >> 4));
-            row[i] =
-                (uint16_t)(((g6 >> 1) << 11) | (r6 << 5) | b5);
-#endif
+        if (gy < 0 || gy >= W2_LCD_HEIGHT) {
+            memset(row, 0, nbytes);
+            continue;
         }
+
+        /* 把屏幕全局 x 区间换算成这块局部缓冲的列区间 */
+        lo = (int32_t)s_clip_l[gy] - (int32_t)x0;
+        hi = (int32_t)s_clip_r[gy] - (int32_t)x0;
+        if (lo < 0) { lo = 0; }
+        if (hi > (int32_t)w - 1) { hi = (int32_t)w - 1; }
+
+        if (lo > hi) {
+            memset(row, 0, nbytes);
+            continue;
+        }
+        /* 圆外整段涂黑：memset 走 32 位写，比逐像素赋值快一个数量级 */
+        if (lo > 0) {
+            memset(row, 0, (uint32_t)lo * 2u);
+        }
+        if (hi < (int32_t)w - 1) {
+            memset(&row[hi + 1], 0,
+                   (uint32_t)((int32_t)w - 1 - hi) * 2u);
+        }
+
+#if W2_LCD_SWAP_RG
+        /* g_buf 在 .noncached_zidata，每次 16 位读/写都要走总线 ——
+         * 实测这才是 430ms/帧 的真正瓶颈（不是运算）。
+         * 改成一次 32 位读、一次 32 位写处理两个像素，显存访问次数减半。
+         * 用 memcpy 而非指针强转，避开 strict-aliasing 优化下的未定义行为；
+         * GCC 在 -Os 下会把它编成单条 ldr/str。 */
+        {
+            int32_t  first = lo;
+            int32_t  i;              /* 只在 SWAP_RG=1 时才有意义，随分支编入 */
+            uint32_t pairs;
+            uint32_t rem;
+
+            if (first & 1) {                 /* 奇数起点先单独处理一个 */
+                row[first] = lcd_swap_rg16(row[first]);
+                first++;
+            }
+            if (first <= hi) {
+                pairs = (uint32_t)(hi - first + 1) / 2u;
+                for (i = 0; (uint32_t)i < pairs; i++) {
+                    uint32_t word, a, b;
+                    uint16_t *pair = &row[first + 2 * i];
+
+                    memcpy(&word, pair, 4u);
+                    a = word & 0xFFFFu;
+                    b = word >> 16;
+                    word = (uint32_t)lcd_swap_rg16((uint16_t)a) |
+                           ((uint32_t)lcd_swap_rg16((uint16_t)b) << 16);
+                    memcpy(pair, &word, 4u);
+                }
+                rem = (uint32_t)(hi - first + 1) & 1u;
+                if (rem) {                   /* 奇数长度，补最后一个 */
+                    row[hi] = lcd_swap_rg16(row[hi]);
+                }
+            }
+        }
+#endif
     }
 }
 
@@ -1282,10 +1467,20 @@ void w2_lcd_flush(const void *buf, uint16_t x, uint16_t y, uint16_t w, uint16_t 
     x1 = (uint16_t)(x + w - 1);
     y1 = (uint16_t)(y + h - 1);
 
-    /* R/G 通道修正：就地改这块缓冲。调用方（LVGL full_refresh / geom 自绘）
-     * 每次都会把要显示的区域重新写一遍，所以就地改写不会累积。 */
+    /* 【分段计时保留】t0/t1 之间这一段的耗时写进报告 word56。
+     * 默认（W2_LCD_CPU_PIXFIX 未定义）整段为空，word56 应归零 —— 这正是
+     * 验证"430ms 像素预处理真的被拿掉"的硬指标。t0/t1 与下面 t2 的计时
+     * 代码一律保留，A/B 回退时不用动。
+     * 理由：圆外区域物理上被钢圈遮住、roi.roi_background_color 已是 0x0000、
+     * full_refresh=1 每帧整屏重画不会残留；R/G 反相改由 24bpp 输出格式与
+     * 面板 DCS 0x3A 保持一致来解决，CPU 不该再碰像素。 */
     t0 = w2_hal_millis();
+#if defined(W2_LCD_CPU_PIXFIX) && W2_LCD_CPU_PIXFIX
+    /* R/G 通道修正 + 圆裁剪：就地改这块缓冲。调用方（LVGL full_refresh /
+     * geom 自绘）每次都会把要显示的区域重新写一遍，所以就地改写不会累积。
+     * 只在回退方案（Makefile 的 W2_LCD_OFFICIAL_24BPP=0）里才走到这里。 */
     lcd_pixels_fix((uint16_t *)(uintptr_t)buf, x, y, w, h);
+#endif
     t1 = w2_hal_millis();
 
 #ifdef W2_LCD_POWER_CYCLE

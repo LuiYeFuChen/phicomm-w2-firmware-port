@@ -116,6 +116,54 @@ ARM_CFLAGS += -DW2_LCD_NO_IRQ -DW2_NO_SLEEP_MANAGER
 # HAL_KEYPAD_FEATURE_POWERKEY 宏内，所以必须显式打开。
 ARM_CFLAGS += -DW2_DBG_STEP_MS=0 -DW2_CLOCK_INIT -DW2_OFFICIAL_BOOT -DHAL_KEYPAD_FEATURE_POWERKEY
 
+# ============================================================================
+# 【显示管线方案总开关】W2_LCD_OFFICIAL_24BPP ?= 1
+#
+# 背景（真机实测 + 官方 SDK 例程对照）：
+#   官方是「RGB565 图层输入 + 24bpp RGB888 输出」，565→888 由 LCD 硬件引擎
+#   完成，CPU 不碰像素。见
+#     third_party/linkit_sdk/project/mt2523_hdk/apps/display_drawing_image/src/display_demo.c
+#     :100 roi.main_lcd_output = lcm_setting.main_lcd_output（24bpp）
+#     :110 layer.color_format  = HAL_DISPLAY_LCD_LAYER_COLOR_RGB565
+#   我们当年把面板设成 16bpp 导致 R/G 反相，才补了 lcd_pixels_fix() 逐像素
+#   圆裁剪 + R/G 交换；g_buf 又在 .noncached_zidata，102400 个非缓存像素
+#   读改写吃掉 430ms/帧（分段计时 word56），整帧 512ms ≈ 2fps。
+#
+# 这一组宏把四个量集中成一个开关，默认走官方新方案：
+#   W2_LCD_OUTPUT_FMT   —— 0x20(24bpp RGB888) / 0x50(16bpp RGB565)
+#   DCS 0x3A 命令字     —— 0x093A1500(0x09/24bpp) / 0x053A1500(0x05/16bpp)
+#   W2_LCD_SWAP_RG      —— 0(CPU 不交换) / 1(CPU 逐像素 R/G 交换)
+#   W2_LCD_CPU_PIXFIX   —— 不定义(flush 不调 lcd_pixels_fix) / =1(恢复调用)
+#
+#   =1（默认，本轮改法）：官方 24bpp
+#       -DW2_LCD_OFFICIAL_24BPP=1 -DW2_LCD_SWAP_RG=0；不定义 W2_LCD_CPU_PIXFIX。
+#   =0（回退到改之前可用的 16bpp + SWAP 版本）：
+#       -DW2_LCD_OFFICIAL_24BPP=0 -DW2_LCD_SWAP_RG=1 -DW2_LCD_CPU_PIXFIX=1。
+#
+# 【一键回退命令】make 不跟踪编译选项变化，必须 clean 后重建：
+#       make clean && make W2_LCD_OFFICIAL_24BPP=0
+#       make verify W2_LCD_OFFICIAL_24BPP=0     # 验证版（命令行变量被子 make 继承）
+#   一次跑完两个产物：
+#       make clean && make W2_LCD_OFFICIAL_24BPP=0 && make verify W2_LCD_OFFICIAL_24BPP=0
+#   回退产物仍落 build/w2_firmware.bin 与 build/w2_firmware_verify.bin。
+#
+# 注意：本组开关**不碰**五个板级宏（W2_LCD_NO_IRQ / W2_NO_SLEEP_MANAGER /
+#       W2_DBG_STEP_MS=0 / W2_CLOCK_INIT / W2_OFFICIAL_BOOT），也不引入
+#       W2_LCD_POWER_CYCLE（省电项 + 无超时死等风险，本轮不做）。
+#       layer.color_format 始终为 RGB565，两种方案都不改。
+# ============================================================================
+W2_LCD_OFFICIAL_24BPP ?= 1
+
+ifeq ($(W2_LCD_OFFICIAL_24BPP),1)
+# 新方案：24bpp RGB888 输出 + RGB565 图层输入，硬件做 565→888。
+# SWAP_RG=0 → lcd_pixels_fix() 里的交换分支不编入；
+# 不定义 W2_LCD_CPU_PIXFIX → w2_lcd_flush() 里那句调用被 #if 剪掉，430ms 归零。
+ARM_CFLAGS += -DW2_LCD_OFFICIAL_24BPP=1 -DW2_LCD_SWAP_RG=0
+else
+# 回退：旧的 16bpp RGB565 + CPU 逐像素圆裁剪/R-G 交换（改之前可用版本）。
+ARM_CFLAGS += -DW2_LCD_OFFICIAL_24BPP=0 -DW2_LCD_SWAP_RG=1 -DW2_LCD_CPU_PIXFIX=1
+endif
+
 # ---- 诊断开关（默认全关，需要时再逐条打开） ----
 # W2_BOOT_REPORT  —— 开机自检报告：写 flash（0x08380000 起）记录构建指纹、
 #                    各外设 init 结果、I2C 扫描位图、PMU 快照、LVGL 单次 flush

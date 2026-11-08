@@ -31,6 +31,9 @@ extern void SystemCoreClockUpdate(void);
 extern volatile uint32_t g_flush_t_pixels;
 extern volatile uint32_t g_flush_t_dsi;
 extern volatile uint32_t g_flush_t_wait;
+/* DSI 命令队列等待上限（20000=未降级 / 500=已降级）与累计失败次数 */
+extern volatile uint32_t g_dsi_q_guard;
+extern uint32_t w2_lcd_dcs_fail_count(void);
 #endif
 
 #ifdef W2_OFFICIAL_BOOT
@@ -113,6 +116,22 @@ static volatile uint8_t g_fsync_status;
  * 判读：0/1 且状态回到 0 = 开机误判已自愈；持续增长 = 链路或时基真不稳。 */
 static volatile uint16_t g_fsync_degrade_cnt;
 
+/* ---- P0-A：主频快照 --------------------------------------------------
+ * 在 w2_app_main() 的官方开机流程里升频之后立刻采，报告 word63/64 落盘用。
+ * 做成全局（非 static）volatile：默认镜像没有 W2_BOOT_REPORT、不写报告，
+ * 但调试器仍可直接看这两个变量；同时也避免 -Wunused-but-set-variable。
+ *
+ * 判读 g_cpu_freq_khz（hal_dvfs_get_cpu_frequency() 返回单位是 kHz）：
+ *   208000 = 208MHz，升频正常；
+ *   26000  = 26MHz，仍停在上电默认档 —— 4.2µs/像素 @26MHz 才解释得通
+ *            430ms/帧 的逐像素循环，那才是最大的隐藏瓶颈。
+ * SystemCoreClock 在本工程读回恒 0（没被 SystemCoreClockUpdate 正确更新），
+ * 不能作为判据，所以必须走 DVFS API。
+ * g_dvfs_target_rc：hal_dvfs_target_cpu_frequency() 的 hal_dvfs_status_t
+ * 返回码，0=HAL_DVFS_STATUS_OK，负数=升频失败。 */
+volatile uint32_t g_cpu_freq_khz;
+volatile int32_t  g_dvfs_target_rc;
+
 static void lvgl_flush_cb(lv_disp_drv_t *drv, const lv_area_t *area, lv_color_t *color_p)
 {
     uint32_t t0 = w2_hal_millis();
@@ -167,7 +186,17 @@ static void lvgl_flush_cb(lv_disp_drv_t *drv, const lv_area_t *area, lv_color_t 
 #define W2_RPT_OFFSET   0x00380000u    /* 相对 flash 基址的偏移 → 绝对 0x08380000 */
 #define W2_RPT_MAGIC    0x57325250u    /* "W2RP" */
 #define W2_RPT_END      0x454E4421u    /* "END!" */
-#define W2_RPT_WORDS    64u
+/* 报告长度从 64 扩到 68 个 word（256 → 272 字节，仍在同一个 4K 擦除块内，
+ * 与 W2_PMU_OFFSET=0x00390000 的 PMU 快照不重叠）。
+ *   word63 = 实际主频 kHz（hal_dvfs_get_cpu_frequency 读回值，P0-A）
+ *   word64 = hal_dvfs_target_cpu_frequency(208000, ...) 的返回码
+ *   word65/66 = 预留
+ *   word67 = W2_RPT_END「结束标记」
+ * 原来 END 固定在 word63，且被 tools/brom_read_report.py 校验；现在 word63
+ * 要让给主频，END 挪到最后一个 word，用 W2_RPT_END_WORD 自适应，
+ * 以后再扩报告长度也不用改 rpt_flush()。 */
+#define W2_RPT_WORDS    68u
+#define W2_RPT_END_WORD (W2_RPT_WORDS - 1u)
 
 /* ==================================================================
  * 【开关】W2_BOOT_REPORT —— 开机自检报告
@@ -214,7 +243,7 @@ static uint32_t rpt_build_id(void)
 static void rpt_flush(uint32_t step)
 {
     g_rpt[3]  = step;
-    g_rpt[63] = W2_RPT_END;
+    g_rpt[W2_RPT_END_WORD] = W2_RPT_END;   /* END 在最后一个 word，word63 让给主频 */
     /* 擦和写之间也喂一次狗：擦除 NOR 期间 CPU 是在 SFI 控制器上等，
      * 喂不进去；把喂狗点放在两次操作之间能把"连续两个长操作"拆开，
      * 降低撞上看门狗周期的概率（w2_dbg.h 里记过擦写导致的复位）。
@@ -298,7 +327,17 @@ static void w2_report_run(void)
     g_rpt[1] = (prev[0] != W2_RPT_MAGIC || prev[1] == 0u ||
                 prev[1] == 0xFFFFFFFFu) ? 1u : (prev[1] + 1u);
     g_rpt[2] = rpt_build_id();
+    /* word4 保留 SystemCoreClock 原样：本工程里它读回恒 0（没有被
+     * SystemCoreClockUpdate 正确更新过），**不能**拿它判断主频。真正可信的
+     * 主频在 word63（hal_dvfs_get_cpu_frequency 读回值，见 P0-A）。 */
     g_rpt[4] = (uint32_t)SystemCoreClock;
+    /* word63/64：主频与升频 API 返回码。快照在 w2_app_main() 的官方开机
+     * 流程里采（升频之后立刻读），报告只是把它落盘。
+     * 判读 word63：208000 = 208MHz 正常；26000 = 仍停在 26MHz 默认档，
+     * 那才是 4.2µs/像素、430ms/帧 的真正瓶颈。
+     * 判读 word64：0 = HAL_DVFS_STATUS_OK，负数 = 升频失败。 */
+    g_rpt[63] = g_cpu_freq_khz;
+    g_rpt[64] = (uint32_t)g_dvfs_target_rc;
     g_rpt[16] = w2_gpio_applied_count();       /* 引脚表套用了多少个脚（期望 49） */
     g_rpt[17] = w2_i2c_live_bus_mask();        /* 哪些 I2C 控制器 init 成功 */
     g_rpt[31] = w2_i2c_up_bus_mask();          /* 哪些总线的 SCL/SDA 自检为空闲高 */
@@ -405,6 +444,17 @@ static void rpt_update_late(uint32_t step)
     g_rpt[56] = g_flush_t_pixels;
     g_rpt[57] = g_flush_t_dsi;
     g_rpt[58] = g_flush_t_wait;
+    /* word59/60：DSI 命令队列等待的自适应上限与累计失败次数。
+     * 20000 = 还没降级（每帧仍烧 8 万次外设读）；500 = 已降级。
+     * 顺带修掉了 send_queue 里 guard-- 下溢导致 ok 恒真的老 bug，
+     * 所以 dcs_fail 现在才会真的涨，可以据此确认 CMD_DONE 到底来不来。 */
+    g_rpt[59] = g_dsi_q_guard;
+    g_rpt[60] = w2_lcd_dcs_fail_count();
+    /* word61/62：累计 flush 次数 + 运行时长(ms)，用来算"每秒刷几次"。
+     * 如果一秒刷了十几次，那除了让单次变快，还应该压刷新频率
+     * （表盘内容本来每秒才变一次）。 */
+    g_rpt[61] = g_lv_flush_cnt;
+    g_rpt[62] = w2_hal_millis();
     w2_dbg_feed();
     rpt_flush(step);
     w2_dbg_feed();
@@ -829,7 +879,13 @@ void w2_app_main(void)
      * DSI PLL 的参考时钟/分频基于 SystemCoreClock，主频不对 → DSI 波形频率
      * 错误 → 面板收不到数据（表现为 TE 不通、FRAME_DONE 不置位）。 */
     hal_dvfs_init();
-    hal_dvfs_target_cpu_frequency(208000, HAL_DVFS_FREQ_RELATION_H);
+    /* P0-A：以前这一句返回值被丢掉，主频到底升没升无从判断（SystemCoreClock
+     * 又读回恒 0）。现在把返回码存进 g_dvfs_target_rc，紧接着用
+     * hal_dvfs_get_cpu_frequency()（返回 kHz）读回实际主频存进 g_cpu_freq_khz，
+     * 由开机自检报告 word63/64 落盘。判读见文件顶部变量注释。 */
+    g_dvfs_target_rc = (int32_t)hal_dvfs_target_cpu_frequency(208000,
+                                                             HAL_DVFS_FREQ_RELATION_H);
+    g_cpu_freq_khz = hal_dvfs_get_cpu_frequency();
     hal_flash_init();
     hal_nvic_init();
     /* 官方 prvSetupHardware()：hal_rtc_init() → hal_dcxo_init()。
