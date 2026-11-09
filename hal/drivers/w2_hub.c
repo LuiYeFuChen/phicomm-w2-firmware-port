@@ -178,6 +178,20 @@ int32_t w2_hub_reg_write(uint32_t addr, uint32_t val)
  * len=256（本驱动所有调用都是整块）时：rem=8，等价于 32 个 8 字节块
  * 全部倒序，发送 262 字节（末尾 1 字节 0xFF 填充）。
  * ------------------------------------------------------------------ */
+/* ---- 原始帧观测快照（HUB? 打印用，真机定位块通道问题） ---- */
+static uint8_t s_dbg_tx16[16];   /* 最近块写帧前 16 字节（发送前采样）   */
+static uint8_t s_dbg_rx16[16];   /* 最近块读回包前 16 字节（完成后采样） */
+
+const uint8_t *w2_hub_dbg_tx16(void)
+{
+    return s_dbg_tx16;
+}
+
+const uint8_t *w2_hub_dbg_rx16(void)
+{
+    return s_dbg_rx16;
+}
+
 int32_t w2_hub_blk_write(uint32_t addr, const uint8_t *buf, uint32_t len)
 {
     uint32_t i, j;
@@ -210,6 +224,9 @@ int32_t w2_hub_blk_write(uint32_t addr, const uint8_t *buf, uint32_t len)
 
     /* 官方发送长度：0x0802244A-0x08022452（adds r2,r5,#6; and r5,#7; add） */
     send_len = len + 6u + (len & 7u);
+
+    /* 帧快照在发送前采样：不管 SPI 成败，HUB? 都能看到帧内容 */
+    (void)memcpy(s_dbg_tx16, s_hub_tx, sizeof(s_dbg_tx16));
 
     /* 262 字节 > 32 字节 polling 上限 → 必须 DMA（阻塞式，裸机可用）。
      * DMA 硬约束：缓冲 4 字节对齐（已保证）+ 非缓存（RAM 不在区域表）。 */
@@ -254,6 +271,8 @@ int32_t w2_hub_blk_read(uint32_t addr, uint8_t *buf, uint32_t len)
 
     rc = (int32_t)hal_spi_master_send_and_receive_dma_blocking(W2_HUB_SPI_PORT,
                                                                &xfer);
+    /* 回包快照：成功与否都采样（前 5 字节命令回显 + 4 字节状态 + 数据头） */
+    (void)memcpy(s_dbg_rx16, s_hub_rx, sizeof(s_dbg_rx16));
     if (rc != 0) {
         return rc;
     }
@@ -263,11 +282,16 @@ int32_t w2_hub_blk_read(uint32_t addr, uint8_t *buf, uint32_t len)
 
 /* 存活探测：0x55 / 0xAA 两轮 256B 写读比对（仿官方 ramtest 0x08020968
  * 的最小版）。返回首错地址，全过返回 W2_HUB_PROBE_PASS。
- * 首错的期望/实际字节另存静态量，经 w2_hub_probe_exp/act() 供诊断打印。 */
+ * 失败阶段（stage 1/2/3）与 SPI 返回码另存静态量，全部路径都必须
+ * 记录——b9ae976 版阶段 1/2（块写/块读 SPI 错）裸 return，HUB? 打出
+ * exp=0x00 act=0x00 的误导显示（真机复现），本版修正。 */
 static uint8_t s_probe_tx[W2_HUB_BLK_MAX];   /* 图案缓冲（不用 DMA，无须对齐） */
 static uint8_t s_probe_rx[W2_HUB_BLK_MAX];
 static uint8_t s_probe_exp;
 static uint8_t s_probe_act;
+static int32_t s_probe_stage;   /* 0=PASS 1=块写SPI错 2=块读SPI错 3=比对错 */
+static int32_t s_probe_wrc;     /* 最近一次块写 SPI rc */
+static int32_t s_probe_rrc;     /* 最近一次块读 SPI rc */
 
 uint8_t w2_hub_probe_exp(void)
 {
@@ -279,30 +303,60 @@ uint8_t w2_hub_probe_act(void)
     return s_probe_act;
 }
 
+int32_t w2_hub_probe_stage(void)
+{
+    return s_probe_stage;
+}
+
+int32_t w2_hub_probe_wrc(void)
+{
+    return s_probe_wrc;
+}
+
+int32_t w2_hub_probe_rrc(void)
+{
+    return s_probe_rrc;
+}
+
 uint32_t w2_hub_probe(void)
 {
     static const uint8_t pattern[2] = { 0x55u, 0xAAu };
     uint32_t round, k;
 
+    s_probe_stage = 0;
+    s_probe_wrc   = 0;
+    s_probe_rrc   = 0;
+
     for (round = 0u; round < 2u; round++) {
         (void)memset(s_probe_tx, pattern[round], sizeof(s_probe_tx));
 
-        if (w2_hub_blk_write(W2_HUB_DRAM_BASE, s_probe_tx,
-                             W2_HUB_BLK_MAX) != 0) {
-            return W2_HUB_DRAM_BASE;    /* 写失败：通道本身不通 */
+        s_probe_wrc = w2_hub_blk_write(W2_HUB_DRAM_BASE, s_probe_tx,
+                                       W2_HUB_BLK_MAX);
+        if (s_probe_wrc != 0) {
+            s_probe_stage = 1;
+            s_probe_exp   = pattern[round];
+            s_probe_act   = 0xFFu;   /* 通道错无实际值：哨兵，见 stage */
+            hal_wdt_feed(HAL_WDT_FEED_MAGIC);
+            return W2_HUB_DRAM_BASE; /* 写失败：通道本身不通 */
         }
         hal_wdt_feed(HAL_WDT_FEED_MAGIC);
 
-        if (w2_hub_blk_read(W2_HUB_DRAM_BASE, s_probe_rx,
-                            W2_HUB_BLK_MAX) != 0) {
+        s_probe_rrc = w2_hub_blk_read(W2_HUB_DRAM_BASE, s_probe_rx,
+                                      W2_HUB_BLK_MAX);
+        if (s_probe_rrc != 0) {
+            s_probe_stage = 2;
+            s_probe_exp   = pattern[round];
+            s_probe_act   = 0xFFu;   /* 同上：哨兵 */
+            hal_wdt_feed(HAL_WDT_FEED_MAGIC);
             return W2_HUB_DRAM_BASE;
         }
         hal_wdt_feed(HAL_WDT_FEED_MAGIC);
 
         for (k = 0u; k < W2_HUB_BLK_MAX; k++) {
             if (s_probe_rx[k] != pattern[round]) {
-                s_probe_exp = pattern[round];
-                s_probe_act = s_probe_rx[k];
+                s_probe_stage = 3;
+                s_probe_exp   = pattern[round];
+                s_probe_act   = s_probe_rx[k];
                 return W2_HUB_DRAM_BASE + k;   /* 首错字节地址 */
             }
         }

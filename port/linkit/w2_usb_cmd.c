@@ -489,12 +489,26 @@ static void send_scan(void)
     }
 }
 
-/* HUB?：SPI3 通道 + hub 存活探测 + hub 关键寄存器原值。
- * 行缓冲 512 字节（硬约束 ≥256：此前 224 字节缓冲被 SENS? 溢出砸栈）。
- * probe 在命令里现场跑（4 次 SPI 事务 + 两次喂狗，毫秒级），不占 boot。 */
+/* 16 字节按空格分隔的十六进制（原始帧观测行用） */
+static void put_hex16(char *b, uint32_t *i, const uint8_t *p)
+{
+    uint32_t k;
+
+    for (k = 0u; k < 16u; k++) {
+        put_u32_hex(b, i, p[k]);
+        b[(*i)++] = ' ';
+    }
+}
+
+/* HUB?：SPI3 通道 + hub 存活探测 + hub 关键寄存器原值 + 块通道原始帧。
+ * 行缓冲 640 字节（硬约束 ≥256：此前 224 字节缓冲被 SENS? 溢出砸栈）。
+ * probe 在命令里现场跑（4 次 SPI 事务 + 喂狗，毫秒级），不占 boot。
+ * 失败形态分三层上报：stage（1=块写错 2=块读错 3=比对错）+
+ * wrc/rrc（SDK SPI 返回码）+ 块写/块读帧前 16 字节 hex —— 一轮真机
+ * 就能区分"帧构造错 / SPI 层拒发 / hub 没写入"三种可能。 */
 static void send_hub(void)
 {
-    char     line[512];
+    char     line[640];
     uint32_t i = 0;
     uint32_t perr;
     uint32_t mbox = 0u;
@@ -506,15 +520,30 @@ static void send_hub(void)
 
     perr = w2_hub_probe();
     if (perr == W2_HUB_PROBE_PASS) {
-        put_str(line, &i, " probe=PASS");
+        put_str(line, &i, " probe=PASS st=0");
     } else {
         put_str(line, &i, " probe=FAIL@0x");
         put_u32_hex8(line, &i, perr);
+        put_str(line, &i, " st=");
+        put_i32(line, &i, w2_hub_probe_stage());
+        put_str(line, &i, " wrc=");
+        put_i32(line, &i, w2_hub_probe_wrc());
+        put_str(line, &i, " rrc=");
+        put_i32(line, &i, w2_hub_probe_rrc());
         put_str(line, &i, " exp=0x");
         put_u32_hex(line, &i, w2_hub_probe_exp());
         put_str(line, &i, " act=0x");
         put_u32_hex(line, &i, w2_hub_probe_act());
     }
+    put_str(line, &i, "\r\n");
+
+    /* 块写帧前 16 字节：应为 05 40 00 04 00 + 0x55 图案（交错重排不影响
+     * 前 8 字节里的图案字节，只是块内倒序，0x55 图案看不出差别；
+     * 0xAA 轮同理）+ 块读回包前 16 字节（5 回显 + 4 状态 + 数据头）。 */
+    put_str(line, &i, "BLKW16 ");
+    put_hex16(line, &i, w2_hub_dbg_tx16());
+    put_str(line, &i, "\r\nBLKR16 ");
+    put_hex16(line, &i, w2_hub_dbg_rx16());
     put_str(line, &i, "\r\n");
 
     /* 邮箱状态与启动寄存器：probe 失败时读回多半是 0x00/0xFF 噪声，

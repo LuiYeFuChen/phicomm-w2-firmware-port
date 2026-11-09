@@ -73,9 +73,27 @@ int32_t w2_hub_blk_read(uint32_t addr, uint8_t *buf, uint32_t len);
 uint32_t w2_hub_probe(void);
 
 /* 首错字节的期望值 / 实际值（仅在 probe 返回非 W2_HUB_PROBE_PASS 后有效，
- * 供 CDC HUB? 命令打印"期望/实际"对照） */
+ * 供 CDC HUB? 命令打印"期望/实际"对照。注意：act=0xFF 且 stage=1/2 时
+ * 0xFF 是"通道错误无实际值"哨兵，不是真实读数） */
 uint8_t w2_hub_probe_exp(void);
 uint8_t w2_hub_probe_act(void);
+
+/* probe 失败阶段：0=PASS 1=块写 SPI 错 2=块读 SPI 错 3=块读比对错。
+ * （b9ae976 版 exp/act 只在阶段 3 有值，阶段 1/2 裸 return 导致
+ *  HUB? 打出 exp=0x00 act=0x00 的误导显示——本版补齐全部路径。） */
+int32_t w2_hub_probe_stage(void);
+
+/* probe 期间最近一次块写 / 块读的 SDK SPI 返回码
+ * （0=OK，-1=INVALID_PARAMETER，-2=PORT 错，-3=BUSY，-4=ERROR）。
+ * stage=1/2 时这两个值就是定位 DMA 路径问题的直接证据。 */
+int32_t w2_hub_probe_wrc(void);
+int32_t w2_hub_probe_rrc(void);
+
+/* 最近一次块写帧 / 块读回包的前 16 字节快照（原始帧观测，HUB? 打印用）。
+ * 块写快照在帧构造完成后、SPI 发送前采样；块读快照在 SPI 完成后采样
+ * （含 5 字节命令回显 + 4 字节状态 + 数据区开头）。 */
+const uint8_t *w2_hub_dbg_tx16(void);
+const uint8_t *w2_hub_dbg_rx16(void);
 
 /**
  * @brief  hub 固件下载（严格按官方 §2.3 序列）：
