@@ -10,6 +10,7 @@
 #include "hal/drivers/w2_dbg.h"
 #include "hal/drivers/w2_lcd.h"
 #include "hal/drivers/w2_hub.h"
+#include "hal/drivers/w2_charger.h"
 #include "apps/watchface/w2_watchface.h"
 #include "apps/diag/w2_key_probe.h"
 #include "apps/input/w2_button.h"
@@ -257,6 +258,11 @@ static void w2_lowbatt_charge_loop(void)
      * 不会被重置。 */
     w2_pmu_init();
 
+    /* 充电管理：静置模式能否把电充进来的命门 —— 16s 看门狗不喂 PMIC
+     * 强制断充，与全负载开机同样适用。配置（电流档/CV/使能）在插着
+     * 时立即做，未插则由下面的 service 检测到插入再配。 */
+    w2_charger_init();
+
 #ifdef W2_USB_LOG
     /* CDC 照常可用：STAT?/BATT? 是静置期间唯一的观测面 */
     w2_usb_bring_up();
@@ -282,6 +288,10 @@ static void w2_lowbatt_charge_loop(void)
 
                 last_ms = now;
                 (void)w2_pmu_get_battery();   /* 喂电量滤波，BATT? 才有数 */
+
+                /* 充电服务：喂 16s 看门狗 + 插拔检测。静置模式电压能否
+                 * 上升全靠它（看门狗断充 = 静置也白充）。 */
+                w2_charger_service_1hz();
 
                 mv = w2_lowbatt_median_mv();
                 if (mv >= W2_LOWBATT_RELEASE_MV) {
@@ -1221,6 +1231,13 @@ void w2_app_main(void)
      *   hal_sleep_manager_init()   —— 长按关机（enter_power_off_mode）的前置条件；
      *   hal_charger_meter_init()   —— AUXADC 电量计，w2_pmu_get_battery() 的数据源。 */
     w2_pmu_init();       w2_dbg_mark(W2_ST_PMU);
+#ifndef W2_SIM
+    /* 充电管理：hal_charger_init（14 项保护寄存器 + 16s 看门狗）+
+     * 电流档 8（364mA）+ CV 4.35V + 输入过压 7V + 软件使能；插着充电器
+     * 立即配置，未插则等 service_1hz() 检测到插入再配（docs/官方充电
+     * 配置逆向.md）。周期喂看门狗在主循环 1Hz 分支。 */
+    w2_charger_init();
+#endif
     w2_display_init();   w2_dbg_mark(W2_ST_DISPLAY);
 
 #ifdef W2_USB_LOG
@@ -1541,6 +1558,13 @@ void w2_app_main(void)
 
         if (now - last_tick >= 1000) {    /* 每秒 */
             last_tick = now;
+
+#ifndef W2_SIM
+            /* 充电服务：喂 16s PMIC 充电看门狗 + 插拔检测/重配置 +
+             * 诊断寄存器快照（BATT? 读回）。必须在 1Hz 节奏内，
+             * 16s 不喂 PMIC 会强制断充。 */
+            w2_charger_service_1hz();
+#endif
 
             /* 帧同步状态快照。必须**每秒**刷新：同步降级后每 300 帧会自愈
              * 重试，状态是会变的，只快照一次会读到过期值。

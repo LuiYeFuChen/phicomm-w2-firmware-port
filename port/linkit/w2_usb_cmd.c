@@ -45,7 +45,8 @@
 #include "memory_attribute.h"  /* ATTR_RWDATA_IN_NONCACHED_RAM：CDC 发送缓冲必须非缓存 */
 #include <stdio.h>      /* printf / setvbuf：LOG 命令与开机日志经 CDC 发出 */
 #include "hal/w2_hal.h"  /* w2_datetime_t / w2_time_get/set / w2_pmu_get_battery* / w2_pmu_is_charging */
-#include "hal/drivers/w2_hub.h"  /* w2_hub_*：SPI3 通道 / hub 探测 / 固件下载 */
+#include "hal/drivers/w2_hub.h"     /* w2_hub_*：SPI3 通道 / hub 探测 / 固件下载 */
+#include "hal/drivers/w2_charger.h" /* w2_charger_*：充电管理诊断寄存器读回 */
 
 /* USB 栈里的全局结构体（usbacm_drv.c:48，非 static） */
 extern UsbAcm_Struct g_UsbACM;
@@ -352,7 +353,12 @@ static void send_batt(void)
     int32_t mv = w2_pmu_get_battery_mv();
     uint8_t pct = w2_pmu_get_battery();
     uint8_t chg = w2_pmu_is_charging() ? 1u : 0u;
-    char line[64]; uint32_t i = 0;
+    /* 行缓冲 256（硬约束 ≥256）：第二行是充电寄存器读回（真机对照
+     * docs/官方充电配置逆向.md §1：充电时 0x8B 低 4 位=0x8 即 364mA
+     * 档、0x8A 低 6 位=0x1A 即 CV≈4.35V、0x87 bit4=1 使能）。 */
+    char line[256]; uint32_t i = 0;
+    const w2_charger_regs_t *cr = w2_charger_regs();
+
     put_str(line, &i, "BATT mV=");
     put_u32(line, &i, (uint32_t)(mv < 0 ? 0u : (uint32_t)mv));
     put_str(line, &i, " pct=");
@@ -360,6 +366,18 @@ static void send_batt(void)
     put_str(line, &i, " chg=");
     put_u32(line, &i, (uint32_t)chg);
     put_str(line, &i, "\r\n");
+
+    /* 充电寄存器原值（PMU 0x87/0x89/0x8A/0x8B 低 8 位） */
+    put_str(line, &i, "CHR 87=");
+    put_u32_hex(line, &i, cr->reg87);
+    put_str(line, &i, " 89=");
+    put_u32_hex(line, &i, cr->reg89);
+    put_str(line, &i, " 8A=");
+    put_u32_hex(line, &i, cr->reg8a);
+    put_str(line, &i, " 8B=");
+    put_u32_hex(line, &i, cr->reg8b);
+    put_str(line, &i, "\r\n");
+
     line[i] = '\0';
     w2_cdc_send(line);
 }

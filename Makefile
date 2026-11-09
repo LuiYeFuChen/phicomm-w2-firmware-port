@@ -116,6 +116,12 @@ ARM_CFLAGS += -DW2_LCD_NO_IRQ -DW2_NO_SLEEP_MANAGER
 # HAL_KEYPAD_FEATURE_POWERKEY 宏内，所以必须显式打开。
 ARM_CFLAGS += -DW2_DBG_STEP_MS=0 -DW2_CLOCK_INIT -DW2_OFFICIAL_BOOT -DHAL_KEYPAD_FEATURE_POWERKEY
 
+# 充电管理：hal_charger.c 的 charging_hw_init() 里 VBAT 过压阈值只有在
+# 定义 HIGH_BATTERY_VOLTAGE_SUPPORT 时才是 4.4V 档（官方运行态 dump
+# 0x8D=4.4V，对应 4.35V 高压电池）。不带这个宏会落到 4.3V 档，与官方
+# 配置不一致。见 docs/官方充电配置逆向.md §1/§4。
+ARM_CFLAGS += -DHIGH_BATTERY_VOLTAGE_SUPPORT
+
 # ============================================================================
 # 【显示管线方案总开关】W2_LCD_OFFICIAL_24BPP ?= 1
 #
@@ -306,6 +312,7 @@ ARM_PORT = port/linkit/w2_port_linkit.c \
            port/linkit/w2_syscalls.c \
            port/linkit/w2_platform.c \
            hal/drivers/w2_hub.c \
+           hal/drivers/w2_charger.c \
            hal/drivers/w2_lcd_nt35350.c
 
 # 启动代码 + 系统初始化（缺了它们链接会因为找不到 Reset_Handler 入口，
