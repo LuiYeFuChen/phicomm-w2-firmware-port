@@ -32,6 +32,7 @@
 #include "hal_spi_master.h"
 #include "hal_gpio.h"          /* hal_gpio_init / hal_pinmux_set_function */
 #include "hal_wdt.h"           /* hal_wdt_feed：长活期间必须周期喂狗       */
+#include "memory_attribute.h"  /* ATTR_ZIDATA_IN_NONCACHED_RAM_4BYTE_ALIGN */
 
 #include "w2_hub.h"
 #include "w2_hub_fw.h"         /* W2_HUB_FW_DRAM / W2_HUB_FW_IRAM         */
@@ -59,12 +60,21 @@ static void w2_hub_pinmux(void)
     hal_pinmux_set_function(HAL_GPIO_28, HAL_GPIO_28_MA_SPI3_A_MISO);
 }
 
-/* ---- SPI DMA 缓冲（硬约束：4 字节对齐；本工程 RAM 不在 cache 区域表，
- * hal_cache_is_cacheable() 对普通 RAM 返回 false，可直接用静态缓冲） ---- */
-/* 块写帧最大 = 5 + 256 + 尾部余量 + 发送长度多出的 6+(len&7) ≈ 269；取 0x200 富余 */
-static uint8_t s_hub_tx[0x200] __attribute__((aligned(4)));
-/* 块读帧最大 = 5 + 256 + 4 = 265；取 0x200 富余 */
-static uint8_t s_hub_rx[0x200] __attribute__((aligned(4)));
+/* ---- SPI DMA 缓冲 ----
+ * 【真机实证 08944e8：st=1 wrc=-1 的根因】本工程 data/bss/heap 全部落
+ * 在 0x100xxxxx（flash.ld 把 .cached_data/bss 偏移到 VRAM 基址），而
+ * w2_cache.c 使能的 cache 区域正是 VRAM_BASE+VRAM_LENGTH = 0x10000000
+ * +4MB —— 即普通静态缓冲在【可缓存】地址区间，SDK 的 DMA 入口对每个
+ * 缓冲跑 hal_cache_is_cacheable() → true → 直接拒绝（-1 INVALID_
+ * PARAMETER）。这就是"寄存器 polling 全通、块操作 DMA 全挂"的原因。
+ *
+ * 修复（对齐工程既有模式：LCD g_buf 的 .noncached_zidata、CDC s_tx 的
+ * ATTR_RWDATA_IN_NONCACHED_RAM）：放 .noncached_zidata 段。该段链接在
+ * RAM 区域（0x00000000+4MB），两个使能的 cache 区域（flash、VRAM）都
+ * 不覆盖 → is_cacheable=false，DMA 放行；同时 CPU 对它的读写天然绕过
+ * cache，DMA 一致性无忧。 */
+ATTR_ZIDATA_IN_NONCACHED_RAM_4BYTE_ALIGN static uint8_t s_hub_tx[0x200];
+ATTR_ZIDATA_IN_NONCACHED_RAM_4BYTE_ALIGN static uint8_t s_hub_rx[0x200];
 
 /* ---- 结果快照 ---- */
 static int32_t          s_init_rc = -1000;   /* -1000 = 尚未 init */
@@ -229,7 +239,8 @@ int32_t w2_hub_blk_write(uint32_t addr, const uint8_t *buf, uint32_t len)
     (void)memcpy(s_dbg_tx16, s_hub_tx, sizeof(s_dbg_tx16));
 
     /* 262 字节 > 32 字节 polling 上限 → 必须 DMA（阻塞式，裸机可用）。
-     * DMA 硬约束：缓冲 4 字节对齐（已保证）+ 非缓存（RAM 不在区域表）。 */
+     * DMA 硬约束：4 字节对齐 + 非缓存 —— 两者都由缓冲所在段保证，
+     * 见文件头 s_hub_tx/s_hub_rx 的注释（08944e8 真机实证）。 */
     return (int32_t)hal_spi_master_send_dma_blocking(W2_HUB_SPI_PORT,
                                                      s_hub_tx, send_len);
 }

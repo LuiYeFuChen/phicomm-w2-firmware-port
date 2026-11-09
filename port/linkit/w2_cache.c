@@ -9,11 +9,17 @@
  * 可缓存区域（照官方配置）：
  *   ① flash  BL_BASE 起 BL_LENGTH+CM4_LENGTH（0x08000000 ~ 0x083E0000）
  *      —— 我们的固件镜像在 CM4 区，XIP 代码/常量取指走 cache，收益最大。
- *   ② VRAM   0x10000000 起 4MB（显存，本工程 CPU 只读不 DMA 写）。
- * RAM 不在区域表里 → 保持 uncached：
- *   - 帧缓冲 g_buf 在 .noncached_zidata，LCD DMA 读它不受 cache 影响；
- *   - CDC 发送缓冲 s_tx 在 ATTR_RWDATA_IN_NONCACHED_RAM，同理；
- *   - 其余 RAM 里的变量本来就是 uncached 访问，没有一致性风险。
+ *   ② VRAM   0x10000000 起 4MB（0x10000000 ~ 0x10400000）。
+ *
+ * 【注意】data/bss/heap 也链接在 0x100xxxxx（flash.ld 把 .cached_data
+ * 偏移到 VRAM 基址），所以普通静态变量也在上面这个可缓存区域内！
+ * 任何要被硬件 DMA 读写的缓冲必须放 .noncached 段（链接在 RAM 区域
+ * 0x00000000+4MB，两个 cache 区域都不覆盖）：
+ *   - LCD 帧缓冲 g_buf 在 .noncached_zidata；
+ *   - CDC 发送缓冲 s_tx 在 ATTR_RWDATA_IN_NONCACHED_RAM；
+ *   - SPI master 的 DMA 入口还会对每个缓冲跑 hal_cache_is_cacheable()
+ *     检查，可缓存地址直接拒绝（-1）—— w2_hub.c 的 SPI DMA 缓冲
+ *     因此必须用 ATTR_ZIDATA_IN_NONCACHED_RAM_4BYTE_ALIGN。
  * ================================================================== */
 #include "hal_cache.h"
 #include "memory_map.h"   /* BL_BASE/BL_LENGTH/CM4_LENGTH/VRAM_BASE/VRAM_LENGTH
