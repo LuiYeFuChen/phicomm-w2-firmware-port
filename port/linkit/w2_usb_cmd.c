@@ -55,6 +55,7 @@ extern uint32_t w2_stat_flush_ms(void);
 extern uint32_t w2_stat_flush_ms_max(void);
 extern uint32_t w2_stat_lv_free(void);
 extern uint32_t w2_stat_sleeping(void);   /* 熄屏态（W2_SLEEP_ENABLE 未开恒 0） */
+extern uint32_t w2_stat_lowbatt(void);    /* 低电静置充电模式（W2_LOWBATT_GUARD） */
 
 /* 传感器状态（w2_bmi160.c 提供，SENS? 命令用） */
 extern uint8_t  w2_bmi160_addr(void);
@@ -396,7 +397,9 @@ static void do_time_set(void)
 
 static void send_stat(void)
 {
-    char line[96]; uint32_t i = 0;
+    /* 行缓冲 256（硬约束 ≥256）：低电静置模式靠这一行判断设备状态，
+     * lowbatt 字段是主判据，别让它被缓冲截断。 */
+    char line[256]; uint32_t i = 0;
     put_str(line, &i, "STAT up=");
     put_u32(line, &i, w2_hal_millis());
     put_str(line, &i, " flush=");
@@ -407,6 +410,8 @@ static void send_stat(void)
     put_u32(line, &i, w2_stat_lv_free());
     put_str(line, &i, " slp=");
     put_u32(line, &i, w2_stat_sleeping());
+    put_str(line, &i, " lowbatt=");
+    put_u32(line, &i, w2_stat_lowbatt());
     put_str(line, &i, "\r\n");
     line[i] = '\0';
     w2_cdc_send(line);

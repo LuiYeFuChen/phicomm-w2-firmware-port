@@ -185,6 +185,19 @@ ifeq ($(W2_SLEEP_ENABLE),1)
 ARM_CFLAGS += -DW2_SLEEP_ENABLE
 endif
 
+# ---- 低电静置充电门（W2_LOWBATT_GUARD）----
+# 过放电池插 USB：全负载开机（208MHz 升频 + 背光 + 传感器轨常开）会把
+# 充电电流拉穿硬件关机阈值 → 掉电 → BROM → 再开机 → 死循环，永远充不
+# 进电（真机现象：USB 反复枚举几秒消失）。门在 w2_app_main() 最前面
+# （板级初始化之前）：电压 <3500mV（或读不出）时进入极简充电循环
+# （26MHz、屏不亮、仅 PMU+CDC+喂狗，STAT? 带 lowbatt=1），连续 3 秒
+# ≥3500mV 软复位进全功能启动。门关闭时启动流程与旧版逐字节一致。
+# 回退：make W2_LOWBATT_GUARD=0
+W2_LOWBATT_GUARD ?= 1
+ifeq ($(W2_LOWBATT_GUARD),1)
+ARM_CFLAGS += -DW2_LOWBATT_GUARD
+endif
+
 # ---- 诊断开关（默认全关，需要时再逐条打开） ----
 # W2_BOOT_REPORT  —— 开机自检报告：写 flash（0x08380000 起）记录构建指纹、
 #                    各外设 init 结果、I2C 扫描位图、PMU 快照、LVGL 单次 flush

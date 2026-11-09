@@ -139,6 +139,185 @@ static volatile uint16_t g_fsync_degrade_cnt;
 volatile uint32_t g_cpu_freq_khz;
 volatile int32_t  g_dvfs_target_rc;
 
+/* ---- USB CDC 初始化（正常开机路径与低电静置模式共用）----
+ * 原来这段内联在 w2_app_main() 里；低电静置充电模式也需要一模一样的
+ * CDC 通道（STAT?/BATT? 是充电期间唯一的观测面），提取成函数避免两处
+ * 漂移。行为与原内联代码逐行一致。 */
+#ifdef W2_USB_LOG
+static void w2_usb_bring_up(void)
+{
+    __asm volatile ("cpsie f" ::: "memory");
+
+    g_usb_init_rc = usb_init() ? 1u : 0u;
+    g_usb_hisr_cnt = 0u;
+    if (g_usb_init_rc) {
+        /* 上限 60000 次（demo 用 103000）；每轮喂狗，避免 WDT 在枚举等待
+         * 期间把板子复位。超时也不阻塞启动，报告里能看到实际状态。 */
+        for (g_usb_hisr_cnt = 0u;
+             g_usb_hisr_cnt < 60000u &&
+             USB_Get_Device_State() != DEVSTATE_CONFIG;
+             g_usb_hisr_cnt++) {
+            usb_hisr();
+            if ((g_usb_hisr_cnt & 0x3FFu) == 0u) {
+                w2_dbg_feed();
+            }
+        }
+    }
+    g_usb_state = (uint32_t)USB_Get_Device_State();
+}
+#endif
+
+/* ==================================================================
+ * 【W2_LOWBATT_GUARD】低电静置充电门（Makefile 默认开）
+ *
+ * 问题：官方固件在电池过放时保持"关机充电"（CPU 不跑、屏不亮、纯充电，
+ * 充到安全电压才开机）。我们此前插 USB → bootloader → 立即全负载开机
+ * （208MHz + 背光 + 传感器轨常开），过放电池的充电电流被负载拉穿关机
+ * 阈值 → 硬件掉电 → BROM → 再开机 → 死循环。真机现象：USB 反复
+ * "枚举几秒→消失→再枚举"，电量永远充不上去。
+ *
+ * 门的位置：w2_app_main() 里 hal_clock/cache/WDT/日志就绪之后、
+ * W2_OFFICIAL_BOOT 板级初始化之前 —— 比一切重负载（DVFS 升频、背光
+ * PWM、PMU LDO 组、传感器轨）都早。PMU 寄存器此刻可访问：PMIC 初始化
+ * 由 bootloader 完成（见 W2_OFFICIAL_BOOT 注释）。
+ *
+ * 行为：电压 < 3500mV（或读不出）→ 进入静置充电循环：
+ *   · CPU 停在 26MHz 默认档（不调 DVFS），屏不亮（显示/背光全跳过），
+ *     传感器轨不开（GPIO22 不拉高）、不跑 I2C 普查、不跑 hub、不开 LVGL；
+ *   · 极简循环：每秒采一次电压 + 喂狗 + CDC 轮询照常（STAT? 带
+ *     lowbatt=1、BATT? 可查电压/百分比）；
+ *   · 连续 3 秒 ≥3500mV → 软件复位，重新走全功能开机（门只在开机
+ *     最前面判一次，正常路径行为完全不变）。
+ *
+ * 电压读取用 hal_charger_meter 原始通道（median of 3），不过
+ * w2_pmu_get_battery_mv() 的 3 点滤波/缓存 —— 门前置时滤波还没建立，
+ * 而且门不能依赖滤波的有效性语义。w2_port_linkit.c 的电量计逻辑零改动。
+ *
+ * 回退：make W2_LOWBATT_GUARD=0。
+ * ================================================================== */
+static volatile uint8_t s_lowbatt_mode;   /* 1 = 正处于低电静置充电模式 */
+
+/* STAT? 查询口：无条件编译（命令模块始终可引用），门关闭时恒 0 */
+uint32_t w2_stat_lowbatt(void)
+{
+    return (uint32_t)s_lowbatt_mode;
+}
+
+#if defined(W2_LOWBATT_GUARD) && !defined(W2_SIM)
+#include "hal_charger.h"   /* hal_charger_meter_init / ..._get_battery_voltage_sense */
+#include "hal_wdt.h"       /* hal_wdt_software_reset：电压恢复后正常重启 */
+
+#define W2_LOWBATT_RELEASE_MV  3500   /* 释放阈值（主理人定） */
+#define W2_LOWBATT_HOLD_RUNS   3      /* 连续 N 秒达标才复位，防单次噪声 */
+
+/* 原始电压：连采 3 次（间隔 20ms）取中值，抗单次 ADC 毛刺。
+ * 直读 hal_charger_meter 通道，不经 w2_pmu_get_battery() 的滤波窗口
+ * （理由见上）。失败返回 -1，上层按"不释放"处理。 */
+static int32_t w2_lowbatt_median_mv(void)
+{
+    int32_t v[3];
+    int32_t t;
+    int     i, j;
+
+    for (i = 0; i < 3; i++) {
+        v[i] = -1;
+        (void)hal_charger_meter_get_battery_voltage_sense(&v[i]);
+        if (i < 2) {
+            w2_hal_delay_ms(20u);
+        }
+    }
+    for (i = 0; i < 2; i++) {
+        for (j = 0; j < 2 - i; j++) {
+            if (v[j] > v[j + 1]) {
+                t    = v[j];
+                v[j] = v[j + 1];
+                v[j + 1] = t;
+            }
+        }
+    }
+    return v[1];
+}
+
+/* 低电静置充电循环：只做 PMU（保供电/电量计）、毫秒时基、CDC、喂狗。
+ * 不返回 —— 唯一出口是电压恢复后的 hal_wdt_software_reset()。 */
+static void w2_lowbatt_charge_loop(void)
+{
+    uint32_t ok_runs = 0u;
+    uint32_t last_ms;
+
+    s_lowbatt_mode = 1u;
+
+    /* 毫秒时基：w2_hal_time_init() 幂等（内部 GPT init 重复调返回
+     * PORT_USED 被忽略），正常路径随后再调一次无影响。 */
+    w2_hal_time_init();
+
+    /* PMU 最小集：PWRHOLD 保供电 + 电源键配置 + sleep manager（usb_init
+     * 的前置）+ 电量计。本循环不返回，所以不存在"初始化两次"的冲突；
+     * OFFICIAL_BOOT 里的 hal_nvic_init() 在此路径不会执行，电源键中断
+     * 不会被重置。 */
+    w2_pmu_init();
+
+#ifdef W2_USB_LOG
+    /* CDC 照常可用：STAT?/BATT? 是静置期间唯一的观测面 */
+    w2_usb_bring_up();
+    setvbuf(stdout, NULL, _IONBF, 0);
+    printf("[w2] LOWBATT: under-voltage, quiet charge mode "
+           "(STAT?/BATT? available)\r\n");
+#endif
+
+    last_ms = w2_hal_millis();
+    for (;;) {
+        w2_dbg_feed();                    /* 硬约束：循环必须喂狗 */
+
+#ifdef W2_USB_LOG
+        usb_hisr();                       /* 维持 USB 枚举/传输 */
+        w2_usb_cmd_poll();                /* STAT?/BATT?/DTR 复位全部可用 */
+#endif
+
+        {
+            uint32_t now = w2_hal_millis();
+
+            if ((uint32_t)(now - last_ms) >= 1000u) {
+                int32_t mv;
+
+                last_ms = now;
+                (void)w2_pmu_get_battery();   /* 喂电量滤波，BATT? 才有数 */
+
+                mv = w2_lowbatt_median_mv();
+                if (mv >= W2_LOWBATT_RELEASE_MV) {
+                    ok_runs++;
+                    if (ok_runs >= W2_LOWBATT_HOLD_RUNS) {
+                        /* 充够了：软复位，重新走全功能开机（门会再判一次） */
+                        hal_wdt_software_reset();
+                    }
+                } else {
+                    ok_runs = 0u;             /* 回落即清零，重新计连击 */
+                }
+            }
+        }
+        w2_hal_delay_ms(20u);
+    }
+}
+
+/* 开机门：低于阈值/读失败 → 静置充电（不返回）；电量足够 → 返回正常开机 */
+static void w2_lowbatt_gate(void)
+{
+    int32_t mv;
+
+    /* 电量计是纯 PMU 寄存器配置（ZCV/BATON_TDET_EN，极轻且幂等），
+     * 不需要 pmu_init() 先行；PMU 寄存器可访问性由 bootloader 的
+     * PMIC 初始化保证。 */
+    w2_hal_time_init();                    /* 采样间隔需要毫秒时基（幂等） */
+    (void)hal_charger_meter_init();
+    mv = w2_lowbatt_median_mv();
+
+    if (mv >= W2_LOWBATT_RELEASE_MV) {
+        return;                            /* 电量足够：正常开机 */
+    }
+    w2_lowbatt_charge_loop();              /* 不返回 */
+}
+#endif /* W2_LOWBATT_GUARD && !W2_SIM */
+
 static void lvgl_flush_cb(lv_disp_drv_t *drv, const lv_area_t *area, lv_color_t *color_p)
 {
     uint32_t t0 = w2_hal_millis();
@@ -954,6 +1133,14 @@ void w2_app_main(void)
     w2_dbg_init();
     w2_dbg_mark(W2_ST_DBG_INIT);
 
+#if defined(W2_LOWBATT_GUARD) && !defined(W2_SIM)
+    /* 低电静置充电门（W2_LOWBATT_GUARD，见文件上部大注释）：此刻时钟/
+     * cache/WDT/日志已就绪，比一切重负载（DVFS 升频、背光、PMU LDO 组、
+     * 传感器轨）都早。低于 3500mV 进静置充电循环不返回；电量足够则
+     * 直接返回，后续启动流程一字节未动。 */
+    w2_lowbatt_gate();
+#endif
+
 #ifdef W2_OFFICIAL_BOOT
     /* ==== 官方开机流程补齐（结构性对齐，不是单点猜测）====
      *
@@ -1048,28 +1235,9 @@ void w2_app_main(void)
      * W2 上读不到，会把整个 usb_init() 跳过。USB 线此刻必然插着（BROM 刚
      * 枚举过），直接初始化。
      *
-     * usb_hisr() 是"读并清中断状态"的轮询式 HISR；官方 demo 在 boot 阶段
-     * 靠它把枚举跑完，之后由 USB20_IRQn 中断继续驱动。我们两处都做：
-     * 这里轮询到 DEVSTATE_CONFIG，主循环里每轮再调一次兜底（无 RTOS 时
-     * 中断万一没挂上也能靠轮询维持枚举）。 */
-    __asm volatile ("cpsie f" ::: "memory");
-
-    g_usb_init_rc = usb_init() ? 1u : 0u;
-    g_usb_hisr_cnt = 0u;
-    if (g_usb_init_rc) {
-        /* 上限 60000 次（demo 用 103000）；每轮喂狗，避免 WDT 在枚举等待
-         * 期间把板子复位。超时也不阻塞启动，报告里能看到实际状态。 */
-        for (g_usb_hisr_cnt = 0u;
-             g_usb_hisr_cnt < 60000u &&
-             USB_Get_Device_State() != DEVSTATE_CONFIG;
-             g_usb_hisr_cnt++) {
-            usb_hisr();
-            if ((g_usb_hisr_cnt & 0x3FFu) == 0u) {
-                w2_dbg_feed();
-            }
-        }
-    }
-    g_usb_state = (uint32_t)USB_Get_Device_State();
+     * 实现细节（枚举等待上限、喂狗节奏）见 w2_usb_bring_up()——
+     * 低电静置充电模式复用同一函数。 */
+    w2_usb_bring_up();
 #endif
 
     /* 背光开起来：走 PMU ISINK 通道 0（实测唯一有效的通路）。
