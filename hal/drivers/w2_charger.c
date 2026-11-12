@@ -125,22 +125,27 @@ static uint32_t w2_charger_apply_config(void)
 
 void w2_charger_init(void)
 {
-    bool plugged = false;
-
-    /* 【c31aedb 复盘】本函数原先在开机关键路径（pmu_init 之后、display
-     * 之前）直接做完整配置；满电+USB 在位设备出现 bootloader 复位循环。
-     * 静态排查（SDK 源码逐行）未找到 CPU 级阻塞原语（PMU 读写、efuse、
-     * GPT 延时、中断掩码、syslog 均有既有验证背书），嫌疑收敛到序列性
-     * PMIC 级事件 —— 因此把全部寄存器写延后到 service_1hz（见
-     * w2_charger_apply_config 注释），本函数只做状态探测，boot 关键路径
-     * 上不再新增任何充电寄存器写（回归 1438d95 已验证的启动序列）。 */
-    (void)hal_charger_get_charger_detect_status(&plugged);
-    s_charging   = plugged;
+    /* 【41af217 复盘升级】boot 期零 charger 调用（含探测）。
+     *
+     * 控制组实验（主理人）：1438d95 重编版满电启动正常 → 环境/工具链
+     * 无罪，bug 在 8f6f966..41af217 新增的 boot 路径代码里。41af217 已把
+     * 配置移出 boot，剩下的探测路径（CHRDET 读 + 4 次寄存器快照）经源码
+     * 复核全部是纯 PMU 寄存器读（hal_charger_get_charger_detect_status
+     * 无轮询；底层 Wrap_D2D_I2C_Read 重试有界 ≤60 次），调用顺序也在
+     * w2_pmu_init() 之后 —— 静态已无可疑点。但真机仍死，无法继续离线
+     * 定位 → 按最小化原则把探测也一并延后：本函数不再触碰任何 SDK/PMU
+     * 接口，boot 关键路径与 1438d95 控制组完全一致。
+     *
+     * 代价：开机到主循环 1Hz 首调之间（数秒）充电处于硬件兜底模式 ——
+     * 与修复前固件的常态相同，无风险。
+     *
+     * 探针保留（RAM 阶段槽 15/16，BROM 可读）：若下一轮真机仍异常，
+     * w2_dbg_slot@0x10098BFC 的 [1]=末次阶段号可直接定位死点。 */
+    s_charging   = false;
     s_cfg_fail   = 0u;
-    s_configured = false;   /* 配置统一交给 service_1hz 完成 */
+    s_configured = false;
 
     w2_dbg_mark(W2_ST_CHARGER_INIT);
-    w2_charger_read_regs(); /* 记录复位默认值（对照逆向文档 §5-4） */
     w2_dbg_mark(W2_ST_CHARGER_READY);
 }
 
