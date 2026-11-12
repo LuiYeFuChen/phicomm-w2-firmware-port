@@ -53,6 +53,16 @@
 #define W2_ST_WATCHFACE     13
 #define W2_ST_MAIN_LOOP     14
 
+/* 充电管理阶段（15-18，c31aedb 满电启动复位循环的定位标记）：
+ * 15/16 = w2_charger_init 前后（boot 路径，只做状态探测）；
+ * 17/18 = apply_config 前后（1Hz service，全部充电寄存器写在这里）。
+ * 若下一轮真机日志停在 15→17 之间，即坐实充电寄存器序列触发
+ * PMIC 级异常；停在其他区间则嫌疑转向别处。 */
+#define W2_ST_CHARGER_INIT  15
+#define W2_ST_CHARGER_READY 16
+#define W2_ST_CHG_CFG_PRE   17
+#define W2_ST_CHG_CFG_DONE  18
+
 /* 屏幕初始化内部细分：20 起 */
 #define W2_ST_LCD_ENTER     20
 #define W2_ST_LCD_PWREN     73   /* GPIO_44 拉高：面板模拟电源使能（新增） */

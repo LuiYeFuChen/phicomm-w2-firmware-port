@@ -35,6 +35,7 @@
 #include "hal_mt2523_pmu_platform.h"   /* PMU_CHR_CON0/2/3/4 地址宏     */
 
 #include "w2_charger.h"
+#include "w2_dbg.h"                    /* w2_dbg_mark：阶段槽（BROM 可读） */
 
 /* ---- 内部状态 ---- */
 static bool     s_configured;   /* 当前插入周期内已完成完整配置 */
@@ -70,10 +71,18 @@ static void w2_charger_read_regs(void)
 
 /* 完整充电配置（官方 battery_driver_turn_on_charging 的轻量复刻）。
  * 前置条件：CHRDET=1（set_constant_voltage 内部会再查一次）。
- * 返回失败步数（0=全部成功）。 */
+ * 返回失败步数（0=全部成功）。
+ *
+ * 【c31aedb 满电启动复位循环后的位置调整】本函数整体移出开机关键路径，
+ * 只在 1Hz service（正常主循环 / 低电静置循环）里调用 —— 此时屏幕已亮、
+ * CDC 已通，若序列触发 PMIC 级异常（suspect：charging_hw_init 的
+ * USBDL_RST / 16s 看门狗武装时机），可被 CDC/BROM 阶段槽直接观测，
+ * 不再表现为无声的 bootloader 复位循环。前后各有 w2_dbg_mark(17/18)。 */
 static uint32_t w2_charger_apply_config(void)
 {
     uint32_t fails = 0u;
+
+    w2_dbg_mark(W2_ST_CHG_CFG_PRE);
 
     /* ① SDK init：14 项保护寄存器（VCDT/USBDL/BC11/CSDAC/BATON/ULC/
      *    LOW_ICH_DB…）+ 16s 充电看门狗使能。幂等，重复调用无害。 */
@@ -105,6 +114,11 @@ static uint32_t w2_charger_apply_config(void)
         fails++;
     }
 
+    /* ⑥ 配置完立即喂一次充电看门狗：hal_charger_init 已把 16s 看门狗
+     *    武装（CHRWDT_EN=1），从这里到下一个 1Hz feed 之间不能留裸窗口。 */
+    (void)hal_charger_reset_watchdog_timer();
+
+    w2_dbg_mark(W2_ST_CHG_CFG_DONE);
     w2_charger_read_regs();
     return fails;
 }
@@ -113,18 +127,21 @@ void w2_charger_init(void)
 {
     bool plugged = false;
 
+    /* 【c31aedb 复盘】本函数原先在开机关键路径（pmu_init 之后、display
+     * 之前）直接做完整配置；满电+USB 在位设备出现 bootloader 复位循环。
+     * 静态排查（SDK 源码逐行）未找到 CPU 级阻塞原语（PMU 读写、efuse、
+     * GPT 延时、中断掩码、syslog 均有既有验证背书），嫌疑收敛到序列性
+     * PMIC 级事件 —— 因此把全部寄存器写延后到 service_1hz（见
+     * w2_charger_apply_config 注释），本函数只做状态探测，boot 关键路径
+     * 上不再新增任何充电寄存器写（回归 1438d95 已验证的启动序列）。 */
     (void)hal_charger_get_charger_detect_status(&plugged);
-    s_charging = plugged;
+    s_charging   = plugged;
+    s_cfg_fail   = 0u;
+    s_configured = false;   /* 配置统一交给 service_1hz 完成 */
 
-    if (plugged) {
-        /* 开机即插着：立即配置到位（官方也是插入事件里就配） */
-        s_cfg_fail   = w2_charger_apply_config();
-        s_configured = (s_cfg_fail == 0u);
-    } else {
-        s_cfg_fail   = 0u;
-        s_configured = false;
-        w2_charger_read_regs();   /* 记录复位默认值（对照逆向文档 §5-4） */
-    }
+    w2_dbg_mark(W2_ST_CHARGER_INIT);
+    w2_charger_read_regs(); /* 记录复位默认值（对照逆向文档 §5-4） */
+    w2_dbg_mark(W2_ST_CHARGER_READY);
 }
 
 void w2_charger_service_1hz(void)
