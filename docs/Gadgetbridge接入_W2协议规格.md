@@ -32,6 +32,11 @@
 2. 向 0x2AA1 分别写"候选 A 封装"和"候选 B 裸帧"的握手包，各等 1s：
    谁收到 `band_shaker` 应答，谁就是对的（写错的候选设备会静默丢弃）。
 
+> **✅ 2026-11-10 已定案（见 §7）**：候选 A 方向正确，但**缺了一层**。
+> 真实链路是 `F0F0F0F1`（L1）→ `<sender> <receiver> 0 <len> `（L1.5，`_mmi_bt_recv_cb`）→ `0xA0` 帧（L2）。
+> 候选 B（裸帧直写）**被证伪**：L1 扫描找不到魔数就整体丢弃（0x081497E2）。
+> 单包 L1 负载硬上限 **60 字节**（0x08149838），所以 120B 的帧必须靠 `DATA<n>` 分片重组。
+
 ---
 
 ## 1. 传输层
@@ -41,11 +46,12 @@
 | Service | `0x18A0`（`000018A0-0000-1000-8000-00805F9B34FB`） | GATT 表 0x08249378 【证】 |
 | Write | `0x2AA1`，handle `0x0025`，WRITE | 0x08249350 【证】 |
 | Read/Notify | `0x2AA0`，handle `0x0022`，READ+NOTIFY（需写 CCCD） | 架构师文档 §1.1 【证】 |
-| `0x2AA2` | 【未】疑为大数据通道；App 侧完全不使用 | 0x08249360 【证存在 / 未用途】 |
+| `0x2AA2` | **dummy disconnect** 通道（业务无关，写它不会触发协议） | 0x080B9708 分支 / 0x08248926 【证·§7.6】 |
 | 加密 | **无**（RC4 是空实现；仅累加和校验） | libCommand.so 【证】 |
 
 Gadgetbridge 实现要点：连上后先写 CCCD 订阅 0x2AA0 notify，再向 0x2AA1 写包；
-设备可能先发固定哑包 `ios indication`（14 字节裸文本，0x0824880f【证】），**必须忽略**。
+设备会在**每次成功写入后**发固定哑包 `ios indication`（14 字节裸文本，0x0824880F【证】），
+**必须忽略**（它是运输层固定回执，与内容无关，不需要回复）——完整论证见 §7.3。
 
 ---
 
@@ -60,8 +66,13 @@ Gadgetbridge 实现要点：连上后先写 CCCD 订阅 0x2AA0 notify，再向 0
 ```
 总长 = len + 8 = strlen + 9。
 
-命令字集合【证】：`DATA` `SYNC` `REQV` `VERN` `ACKY` `ACKN` `EXCD` `MAPX` `MAPD` `CAPC` `MREE`
-（另有固件内部路由串 `ANDROID` `IOS` `NOTIFY`；SPP 握手串 `MTKSPPForMMI`）。
+命令字集合【证】：`DATA` `SYNC` `ACKY` `ACKN` `VERN`（固件表 0x08287B78，实为 5 项，见 §7.4.1）
+（另有固件内部路由串 `band_sender` `band_receiver` `band_shaker`；SPP 握手串 `MTKSPPForMMI`）。
+
+> **⚠ 校正（§7.4.1 定案）**：`REQV`/`EXCD`/`MAPX`/`MAPD`/`CAPC`/`MREE` 都**不是 L1 命令字**。
+> `REQV` 是 `SYNC` 的参数（`cmd_buf_plain` == `REQV` 才是版本请求，0x0814971A）；
+> `EXCD`/`MAPX` 等属 SPP/`bt_notify` 另一条通道，DOGP 链路上不会出现。
+> 且命令字是**从负载第 0 字节开始匹配的 5 字节**，`band_…` 这种 5 字符前缀会被判为 0xFF（未命中）。
 
 解析端（App）只认前 4 字节 + 头内 u32 长度（`getCmdTypeFromJni`/`getDataLenthFromJni`，
 旧"atoi(buf+5)"结论已作废）【证】。
@@ -240,13 +251,296 @@ L2 帧：`subcmd` = 0x02；payload 表条目 `payload[5]` = **0x04**；数据 **
 
 | # | 项 | 方法 | 结果 |
 |---|---|---|---|
-| 1 | L1↔L2 衔接（§0.1 候选 A/B） | 写 0x2AA1，看 band_shaker 应答 | ☐ |
-| 2 | 握手字面量 `band_shaker` vs `BAND_SHAKE_CMD` | 各发一次 | ☐ |
+| 1 | L1↔L2 衔接（§0.1 候选 A/B） | 写 0x2AA1，看 band_shaker 应答 | ✗ 6 种组合全灭（§7.5 定位到 0x081497E2 / 0x08149838 / 0x080AC51E）；已改写为 §7.7 五步 |
+| 2 | 握手字面量 `band_shaker` vs `BAND_SHAKE_CMD` | 各发一次 | ✔ 反汇编定案：线上只用小写 `band_shaker`（0x0823F6B2），`BAND_SHAKE_CMD` 仅为日志串（0x0823F67F） |
 | 3 | ~~载荷表锚点~~（已定 buf[8]，§3.0） | 由多包必然性推出；实测绑定是否成功即验证 | ☐ |
 | 4 | 对时字段序（§5.4 候选 A/B） | 表盘时间是否跳到 UTC | ☐ |
 | 5 | user id 类型：十进制 ASCII vs 二进制 | 同上，绑定成功与否 | ☐ |
 | 6 | ACK 帧方向与必要性 | 数据同步时是否每包都需 ACK | ☐ |
-| 7 | 0x2AA2 特征用途 | 枚举 handle 表观察 | ☐ |
+| 7 | 0x2AA2 特征用途 | 枚举 handle 表观察 | ✔ 反汇编定案：dummy disconnect 通道（0x080B9708，日志 0x08248926），业务无关 |
+| 8 | 是否每次写都回 `ios indication` | 向 0x2AA1 写 1 字节 `0x00` | ☐ §7.3 判别法 |
+| 9 | L1 `LEN` 上限 60 是否硬限 | 发 LEN=61 的合法信封 | ☐ 预期被 0x08149838 拒 |
+
+---
+
+## 7. 真机验证结果与衔接规则（2026-11-10 实测 + 反汇编对齐）
+
+> 本章回答三个真机卡点问题。**核心结论：0xA0 帧不是"直接写 0x2AA1"就能进固件的，
+> 它必须先过 L1 信封（`F0F0F0F1`，且 `<60` 字节），再过一道 L2 文本路由头
+> （`… band_receiver 0 <len> `），最后才被 `_mmi_bt_recv_cb` 按"首字节 0xA0 + 累加和"收下。
+> 上一轮 6 种组合全部缺第二道，所以零响应。**
+
+### 7.1 真机事实（采信实测，作为本章基线）
+
+| # | 输入 | 设备反应 | 判定 |
+|---|---|---|---|
+| 1 | 写 `F0F0F0F1 00 00 00 0C "band_shaker\0"`（20B）→ 0x2AA1 | notify `ios indication`（14B 裸文本，无信封） | 信封层接受，业务层未命中 |
+| 2 | 其它合法信封文本 | 同样只得 `ios indication` | 同上 |
+| 3 | 不合法格式 | 静默 | 信封层丢弃 |
+| 4 | 连接后不写 | 设备不发任何数据 | 设备不主动推 |
+| 5 | 裸 0xA0 帧 / 信封`DATA`+帧 / 信封`band_receiver`+帧 / `band_sender band_receiver 0`+帧，× 0x2AA1 与 0x2AA2 | **零响应** | 全部死在 §7.4 的三道闸门 |
+
+`ios indication` 的语义见 §7.3 —— 它是**运输层固定回执**，不是应答，也不是"切换 indication 模式"的指令。
+
+---
+
+### 7.2 层次修正：不是 3 层，是 4 层（本次挖出的第 2.5 层）
+
+上一版 §0 的三层模型漏掉了 `bt_notify`（MTK 通用通知框架）这一层，把它和 DOGP 混为一谈。
+
+| 层 | 模块 / 符号 | 地址证据 | 职责 |
+|---|---|---|---|
+| L0 | `ble_dogp_adp_*`（BLE DOGP 适配） | 代码 0x080B9644 / 0x080BA254；字符串 0x08248681~0x08248E96 | GATT 特性读写、MTU/CCCD、连接间隔、"ios indication" |
+| **L1** | `bt_notify`（`bt_notify_parse_header` / `bt_notify_parse_cmd` / `bt_notify_parse_data_header`） | 0x08149774 / 0x08149608 / 0x08147F70；符号名来自日志串 0x08286ABB / 0x08287C60 / 0x08287A68 | `F0F0F0F1` 信封扫描、长度解码、**5 字符命令字路由**、多包重组 |
+| **L1.5** | `mmi_bt` 文本路由头 | `_mmi_bt_recv_cb` 0x080AC4C4；`"%s %s 0 %d "` 0x0823F5B5 | `<sender> <receiver> 0 <len> ` + 负载，按 receiver 名分发 |
+| L2 | 0xA0 业务帧 | 0x080AC58C `and #0xF0 / cmp #0xA0` | 分包/累加和/cmdID/subcmd |
+| L3 | payload 表 | 0x080ADA04 / 0x080ACD60 | 见 §4 |
+
+**衔接关系一句话**：`F0F0F0F1` 只属于 L1；`band_sender/band_receiver` 只属于 L1.5；`0xA0` 只属于 L2。三者**必须同时出现**，缺一层就在该层被静默丢弃，且**不产生任何错误回包**（这就是真机"零响应"的原因）。
+
+---
+
+### 7.3 Q1 ｜ `ios indication` 到底是什么【证】
+
+**字符串**：`0x0824880F`（14 字节，无 NUL 之外的修饰）。
+整片扫描只有两处**常量池引用**（都是 `ldr r1,[pc,#…]`）：
+
+| 常量池地址 | 使用它的指令 | 所在函数 |
+|---|---|---|
+| `0x080B93B4` | `0x080B9356 ldr r1,[pc,#92]` | `ble_dogp_adp_evt_handler` 分支（0x080B9188 起的函数体内） |
+| `0x080B96F8` | `0x080B969E ldr r1,[pc,#88]` | 写特性数据到达处理（0x080B9644 起的函数体内） |
+
+**唯一构造/发送点：`0x080BA254(conn_handle, text)`**（栈上组包，逐字节可复原）：
+
+```
+0x080BA25C  memset(sp+8, 0, 32)            ; 32 字节发送记录
+0x080BA266  [sp+8]  = 0x11 (u16)           ; 载荷长度 = 17
+0x080BA268  [sp+10] = 0x1B (u8)            ; 类型/opcode
+0x080BA26C  [sp+11] = 0x22 (u8)
+0x080BA27C  [sp+12] = 0x00 (u8)
+0x080BA272..280  memcpy(sp+13, text, 14)   ; "ios indication"
+0x080BA29E  bl 0x081522A8                  ; 运输层发送
+```
+
+**发送原语链**【证】：`0x081522A8(conn, pkt)` → `pkt[0..1]`=u16 载荷长、`pkt[2]`=类型（0x1B）→ `0x0815C700(conn, type, len)` 分配 → `0x0815988C` 拷贝 `pkt+2` 起 len 字节 → `0x0815C770` 提交。
+附带证据：`0x081522D8 cmp r3,#27`（即 0x1B）时把日志串置空 —— opcode 0x1B 是**免日志的特殊类型**。
+
+**线上字节（19 字节，实测 14 字节可见载荷与代码一致）：**
+
+```
+11 00  1B  22 00  "ios indication"
+└─┬─┘  └┬┘ └──┬──┘
+ u16=17  op   +3 字节头
+```
+
+**触发条件**【证】：
+
+- `0x080B96A0`：**每一次成功收下的写特性数据之后**，无条件执行（先 `0x080B9698 bl 0x080B9BC0` 投递事件，再发）。
+  唯一的门槛在 `0x080B965C~0x080B967A`：若 `len > 0x800 - ctx[0x810]`（接收缓冲只剩这么点）则打 `write buffer is full` 并截断，但**照发**。
+- `0x080B9358`：另一条分支，条件 `ctx[0x810] != 0`（缓冲里还有残留字节）。
+
+**结论（回答"是回执还是模式切换指令"）**：
+
+1. 它是**运输层（L0）的固定回执/保活**，**与收到的内容无关**——不发也是硬编码常量，不是解析结果。【证】
+2. 它**不是**"要求主机切换到 indication 模式"的协商指令：没有对应的解析分支、没有状态机、返回值只用来打日志
+   （`0x080B96A6` 起："ble_dogp_adp_write_data fail/success" 0x082489E9 / 0x08248A22）。
+3. **主机侧处理方式：忽略**。不需要回任何东西；也不必为它切 indication。收到它只能证明"写入已被 L0 收下"。
+
+> 【未】"不合法格式静默"与"每次写都发"表面冲突。两种可能：
+> (a) 静默的观测发生在 0x2AA2（dummy disconnect 特性，走 0x080B9708 另一条分支）；
+> (b) 观测窗口没覆盖到。
+> **判别法**：向 **0x2AA1** 写 1 字节 `0x00`（绝对不是合法信封），看是否仍收到 `ios indication`。
+> 收到 → (b)，该回执与内容无关；收不到 → 回执挂在 L1 解析成功之后（则 §7.3 结论 1 需要下调为"解析成功后的回执"）。
+
+---
+
+### 7.4 Q2 ｜ buf 的确切构成与二进制帧被丢弃的指令地址【证】
+
+#### 7.4.1 第一道：L1 信封（`bt_notify`）
+
+**发送侧模板**（设备→手机，`0x0814872A`~`0x08148794` 逐字节可复原）：
+
+```
+0x0814872A..38  [sp+28..31] = F0 F0 F0 F1
+0x08148744..4C  [sp+32..34] = 00 00 00
+0x08148750      [sp+35]     = LEN = strlen(text)+1        ; 4 字节大端，故 LEN 上限 255
+0x0814870C      cmp r8,#0x3C   → LEN > 60 直接返回 1（放弃）
+0x08148770      memcpy(ctx+0x478, sp+28, 8)               ; 8 字节信封头
+0x08148780      memcpy(ctx+0x480, text, LEN)              ; 文本 + NUL
+0x0814878A..94  memcpy(ctx+0x478+9+strlen, extra, extra_len)   ; ★ 文本 NUL 之后的二进制附加段
+0x08148738      cmp (LEN + extra_len), #0x400 → >1024 放弃
+```
+
+**关键点**：`LEN` 只计"文本 + NUL"，**二进制附加段挂在 NUL 之后、不计入 LEN**。这正是上一版 §2 里"分配 = len+9"的来源。
+
+**接收侧扫描**（`bt_notify_parse_header`，0x08149774）：
+
+| 地址 | 行为 |
+|---|---|
+| 0x081497A2 | `if (ctx[0x434] <= 14) return` —— 总收包 < 15 字节直接不看 |
+| 0x081497B4~D6 | 在整块接收缓冲（ctx+0x34，长度 ctx[0x434]）里**逐字节滑动**找 `F0 F0 F0 F1` |
+| **0x081497E2** | **找不到 → `0x081481A4(conn, len-3)` 丢弃全部**，并打 `invalid cmd header %x×8`（0x082875ED） |
+| 0x08149834 | `if (ctx[0x438] > 60)` → 打 `error,cmd len too long!`（0x08287591）+ 丢 8 字节 → **这就是任何 >60 字节信封必然被拒的地址** |
+| 0x0814985E~70 | 取 `F0F0F0F1` 之后 4 字节按**大端 u32** 存进 ctx[0x438] |
+| 0x08149878 | `0x081481A4(conn, i)` —— 只丢掉魔数之前的垃圾，魔数保留在 buf[0] |
+| 0x0814989C | `if (ctx[0x438]+7 < ctx[0x434]) → bt_notify_parse_cmd`（够一包才解析） |
+
+**`bt_notify_parse_cmd`（0x08149608）**：
+
+| 地址 | 行为 |
+|---|---|
+| 0x08149644 | `memcpy(ctx+0x43C, ctx+0x3C, ctx[0x438])` —— 负载 = 信封头后第 8 字节起，长度 = LEN |
+| 0x08149652 | `if (ctx[1] != 0)` → 走文本缓冲分支 `0x08148028`；否则走命令字分支 |
+| 0x0814968E | `bt_notify_parse_data_header(conn, payload, len, &type)` → 0x08147F70 |
+
+**命令字表（0x08287B78，5 项 × 8 字节 = `{char* name; u8 type}`）**【证】：
+
+| i | 字面量 | 地址 | type |
+|---|---|---|---|
+| 0 | `DATA` | 0x082696ED | 0x00 |
+| 1 | `SYNC` | 0x08287A07 | 0x01 |
+| 2 | `ACKY` | 0x082872AA | 0x02 |
+| 3 | `ACKN` | 0x082872AF | 0x03 |
+| 4 | `VERN` | 0x08286F87 | 0x04 |
+
+- 默认 type = `0xFF`（0x08147F8C `strb r3,[r6]`），查不到就 0xFF。
+- **`REQV` 不在表里**：它是 `SYNC` 的**参数**。`0x0814971A ldr r0,=0x08287552("REQV")` + `0x0814971E bl strcmp(r4=ctx+0x441)` —— 即 `cmd_buf_plain`（= 负载 + 5）等于 `REQV` 时才是版本请求。**上一版 §2 把 `REQV` 列为命令字是错的，此处更正。**
+- `0x08147FD8 ldrb r3,[r4, len-1]` → **负载最后一个字节必须是 `0x00`**（NUL 计入 LEN）。
+
+**`DATA` 的真实语义 = 分片重组计数器**（0x08149518）：
+
+```
+0x0814952C  atoi(ctx+0x441)         ; 文本 "DATA" 之后的十进制数
+0x0814954E  ctx[0x28] = 该数值        ; 期望总字节数
+0x08149554  ctx[0x2C] = 0            ; 已收字节数
+0x0814955A  0x08148370(conn, ctx[0x438]+8)   ; 把本包负载拼进组装缓冲
+0x08149562  if (ctx[0x2C] < ctx[0x28]) → state=2（等下一包，不报错）
+0x08149570  else → state=3, 0x08149480 排空, 再进 bt_notify_parse_header
+```
+
+即：**`DATA<十进制总长>`，靠后续包累加到总长才算一帧完整**。单包发不完就永远停在 state=2。
+
+#### 7.4.2 第二道：L1.5 文本路由头（`_mmi_bt_recv_cb`）
+
+**注册点**：`0x080AF3A6 ldr r3,[pc,#52] → 0x080AF3DC` 里存的是 `0x080AC4C5`（Thumb 位），
+`0x080AF3AC str.w r3,[r4,#0x108]` 写进通道上下文的回调槽；随后 `0x080AF3B8 b.w 0x081484DC(0, "band_sender", X)` 完成注册。
+（这也是全固件**唯一**一处引用 `_mmi_bt_recv_cb` 地址的地方。）
+
+**原型**：`_mmi_bt_recv_cb(const char* receiver_id, const char* data, uint16_t data_len)`
+—— 日志 `[MMI_BT]_mmi_bt_recv_cb receiver_id:%s / data_len:%u / data: %s`（0x0823F632 / 0x0823F65A / 0x0823F611）。
+
+**三道闸门（二进制帧就是死在这里，逐条给地址）**：
+
+| # | 地址 | 指令 | 条件 | 不满足时 |
+|---|---|---|---|---|
+| G1 | **0x080AC51A** | `mov r0,r5` + `0x080AC526 bl strcmp` | `strcmp(receiver_id, "band_receiver") == 0`（字面量 0x0823F5CD） | `0x080AC51E bne.w 0x080AC924` → **静默 return** |
+| G2 | **0x080AC57C** | `cmp r7,#0x78 ; bhi.w 0x080AC924` | `data_len <= 120` | 静默 return |
+| G3 | **0x080AC58C** | `ldrb r3,[r5,#0]` / `and r3,#0xF0` / `0x080AC592 cmp r3,#0xA0` / `0x080AC594 bne.w 0x080AC912` | `(data[0] & 0xF0) == 0xA0` | 0x080AC912 打 `Sync header error!`（0x0823F787 @0x080AC944）后 return |
+| G4 | **0x080AC5C0~D8** | `Σ data[0..len-2] (u8) != data[len-1]` | 累加和 = 末字节 | `0x080AC8FA` 打 `Check sum error sumCheck: %x, CHK: %x`（0x0823F75F @0x080AC940） |
+
+**通过后**（0x080AC5DC 起）：
+
+```
+0x080AC598  sl = data[5] + 6                    ; 帧总长 = data[5]+6
+0x080AC5DE  全局头[+0] = data[1]                ; 当前包序号
+0x080AC5E2  全局头[+2] = data[2]                ; 总包数
+0x080AC5F0  全局头[+4] = (data[3]<<8) | data[4] ; 总数据长（大端 u16）
+0x080AC5EC  r8 = data[7]                        ; 本包 payload 长
+0x080AC5FA  r1 = data[6]                        ; subcmd
+0x080AC5F2  if (data[2] == 1) 单包: memset(头+6,0) ; memcpy(头+10, data+6, len-7) ; 头[6] = len-7
+0x080AC61C  else 多包: if (头[0x0A] != data[6]) 打
+                     "Same sub_cmd curPack %u"(0x0823F6DD@0x080AC7C0) /
+                     "Not Same subcmd in mutiple package."(0x0823F6F5@0x080AC7C4)
+```
+
+> 注意 `data[5]+6` 与 §3 写的"帧长-7"差 1：`data[5]` 存的是 **帧长-6**（含 `data[0..5]` 六字节头），
+> 与 `0x080AC5C0 ldrb r2,[r5,sl]`（校验字节位置 = data[data[5]+6]）自洽。§3 的公式请按此更正。
+
+**握手的线上字节（本次完全解出）**【证】：
+
+```
+0x080AC52C  cbnz r0 → 若 strcmp(data, "band_shaker") == 0（"band_shaker" @0x0823F6B2，池 0x080AC7A0）
+0x080AC52E  打 "[MMI_BT]_mmi_bt_recv_cb BAND_SHAKE_CMD"（0x0823F67F）  ← 只是日志，不是线上命令
+0x080AC54A  strlen("band_sender") = 11
+0x080AC55A  sprintf(buf, "%s %s 0 %d band_shaker", "band_sender", "band_receiver", 11)
+            （格式串 0x0823F6A7；两个实参 0x0823F5C1 / 0x0823F5CD）
+0x080AC56C  0x08148954(chnl, buf, strlen(buf), 1)   → 走 L1 信封发出
+0x080AC574  *(u8*)(0x1039BFAC + 281) = 1            ; 握手完成标志
+```
+
+于是实际 notify 字节 = `F0 F0 F0 F1 00 00 00 2B` + `"band_sender band_receiver 0 11 band_shaker\0"`（共 8+43=51 字节）。
+**这就是"握手成功的判定包"** —— 上一轮没抓到它，说明 G1 之前就已经被丢了。
+
+#### 7.4.3 合起来：一条完整上行报文的字节布局【推】
+
+```
+┌──────────── L1 信封（bt_notify，LEN ≤ 60）────────────┐
+F0 F0 F0 F1 | 00 00 00 LEN | "DATA" + <十进制总长> + "\0" | <二进制附加段>
+                                                          └──┬──┘
+                                                             └─→ 交给 L1.5
+L1.5 的数据区必须以 0xA0 开头、长度 ≤ 120、末字节 = 前面所有字节的 u8 累加和
+```
+
+即上行应为：`DATA<总长>\0` + `<0xA0 帧…>`，且 **receiver_id 必须能解析出 `band_receiver`**。
+【未】`band_receiver` 这个 token 究竟位于附加段（作为 L2 帧前的 ASCII 前缀 `band_receiver 0 <len> `），
+还是由 L1 组装完成时按注册名补齐 —— 这两种情况线上字节不同，见 §7.7 第 1/2 步判别。
+
+---
+
+### 7.5 上一轮 6 种组合为什么全灭（逐条定位）
+
+| 组合 | 死在哪 |
+|---|---|
+| 裸 0xA0 帧直写 | L1 扫描 0x081497B4 找不到 `F0F0F0F1` → 0x081497E2 **整体丢弃** |
+| 信封 `DATA` + 帧（无十进制总长） | 0x0814952C `atoi` 得 0 → ctx[0x28]=0，或 LEN 与 `+7` 比较不过 → 0x0814989C 不解析 |
+| 信封 `band_receiver` + 帧 | `band_receiver` 前 5 字符 `band_` 不在命令字表 0x08287B78 → type=0xFF → 0x08148C62 走空分支，不投递给 L1.5 |
+| `band_sender band_receiver 0` + 帧（无信封） | 同第 1 行，L1 就丢了 |
+| 10 包 × 120B | 即使放进信封，**单包 L1 负载 > 60 就被 0x08149838 拒**（`cmd len too long!`） |
+| 全写 0x2AA2 | 0x2AA2 是 **dummy disconnect** 特性（`dummy disconnect handle=0x%04x` 0x08248926），走 0x080B9708 分支，与业务无关 |
+
+---
+
+### 7.6 Q3 ｜ 前置条件清单
+
+| 候选 | 判定 | 证据 |
+|---|---|---|
+| 先写 CCCD 订阅 0x2AA0 | **必需（已完成）**，只影响设备→手机方向；实测已能收到 notify | 0x082486C8 `read characteristic cccd value = %d` |
+| 先发大写 `BAND_SHAKE_CMD` 文本 | **否** —— 它只是日志串（0x0823F67F），线上握手用的是小写 `band_shaker` 作为**数据段** | 0x080AC52E / 0x0823F6B2 |
+| 必须 write-without-response | **否** —— 0x081485A0 分派只看 `[ctx+36] & 2`，不看 write 类型 | 0x081485AE `lsls r3,r0,#30` |
+| 0x2AA2 需特殊头 | **否（且 0x2AA2 用不上）** —— 是 dummy disconnect 通道 | 0x080B9708 / 0x08248926 |
+| 首次写触发连接上报 | **是（自动）** —— 第一次写时按 `[0x00][6B BD_ADDR][handle u16]` 组 8 字节记录回调给应用层，并清 first-write 标志 | 0x080B930A~0x080B934A、0x082488A9 `write characteristic: connect and first write` |
+| **LEN ≤ 60**（新发现） | **是** | 0x0814870C / 0x08149834 |
+| **数据段首字节 0xA0 且末字节 = 累加和**（新发现） | **是** | 0x080AC594 / 0x080AC5D6 |
+
+---
+
+### 7.7 下一轮真机二分（5 步，每条带判定）
+
+按顺序做，**任一步判定失败就停在该步**，不要跳。
+
+| # | 动作 | 判定（通过 / 失败） |
+|---|---|---|
+| 1 | 向 0x2AA1 发 `F0F0F0F1 00 00 00 0C "band_shaker\0"`，**抓全 60s 内所有 notify 并打印 hex** | 通过：出现 `F0 F0 F0 F1 … "band_sender band_receiver 0 11 band_shaker"`（51B）。失败：仍只有 `ios indication` → 说明 G1 的 receiver_id 不由数据段提供，改试第 2 步 |
+| 2 | 发 `F0F0F0F1` + `00 00 00 13` + `"DATA14 band_receiver\0"`（LEN=19，总 27 字节） | 通过：收到 `band_shaker` 应答 → 数据段布局 = `DATA<n><ASCII 路由头>`；失败：静默 → 路由头在附加段 |
+| 3 | 发两段式：文本 = `DATA<23>` + NUL，附加段 = `band_receiver 0 0 `（共 23B 计入总长） | 通过：收 `band_shaker` 应答 → 确认"文本"NUL 后跟 ASCII 路由头；失败：换 `band_shaker` 作路由头重试 |
+| 4 | 在 3 通过的基础上，附加段改为 `band_receiver 0 11 band_shaker`（无 0xA0） | 通过：收 `band_shaker` 应答 → 说明 **握手走 ASCII 数据段、与 0xA0 无关**，可先完成握手再发帧 |
+| 5 | 握手成功后发一条完整 0xA0 帧：附加段 = `band_receiver 0 <n> ` + 帧（帧首 0xA0，末字节改对累加和，总 LEN ≤ 60、数据段 ≤ 120） | 通过：收到 §3.1 的 7 字节 ACK 帧 `A0 01 01 00 FE 01 A1` → 全链路打通；失败：按 §7.8 三条假设分别试 |
+
+---
+
+### 7.8 若第 5 步仍失败：三条最可能假设 + 判别法
+
+| 假设 | 内容 | 判别法 |
+|---|---|---|
+| H1 | 0xA0 帧必须**单包首字节起算**、`data[3..4]` 大端总长必须等于实际 payload 和，且 `data[5] = 帧长-6`；上一轮可能用了"帧长-7" | 用 `A0 01 01 00 0A 04 <subcmd> <len> …Σ` 这种手工最短帧（单包、total=1、payload 4B）试，看是否回 `Sync header error!` 以外的反应（该日志可经 USB CDC/syslog 抓到） |
+| H2 | L1.5 的 `data` 指针实际指向**整段附加段**（含 `band_receiver` 前缀），而不是跳过前缀后的帧 | 把附加段写成 `band_receiver 0 <n> ` + 帧 与直接写帧 各发一次，看哪次能过 G3（G3 只在 `data[0]&0xF0==0xA0` 时放行，若前缀未被跳过则必失败） |
+| H3 | `DATA<n>` 里的 n 是**含 ASCII 路由头的总字节数**而非仅 L2 帧长 | 把 n 分别按"仅帧长"、"路由头+帧长"两种填法各发一次；只有一种能过 `ctx[0x2C] >= ctx[0x28]` 进入 state=3 |
+
+**通用取证手段**（不依赖猜测）：设备 syslog 里这几条串是**唯一**能区分上述假设的：
+`Sync header error!`（G3 失败）、`Check sum error sumCheck: %x, CHK: %x`（G4 失败）、
+`error,cmd len too long!%d,=%d`（L1 超长）、`invalid cmd header %x …×8`（L1 没找到魔数）、
+`Not Same subcmd in mutiple package.`（多包 subcmd 不一致）。
+抓到哪条，就直接定位到 §7.4 的哪一道闸门。
 
 ---
 
@@ -281,3 +575,25 @@ default → 0x080AD9D8
 | 0x080ACD60 | 通用 subcmd 分发（表结构：op@+5/len@0x408/count@0x40C） |
 | 0x08249350/60/78 | GATT 属性表（0x2AA1/0x2AA2/0x18A0） |
 | 0x0823F5CD/5C1/6B2 | `band_receiver` / `band_sender` / `band_shaker` 字符串 |
+
+### 附录 B.2：§7 新增复核（DOGP → bt_notify → mmi_bt 衔接链）
+
+| 地址 | 内容 |
+|---|---|
+| 0x080BA254 | `ios indication` 的唯一组包/发送点（19 字节记录，opcode 0x1B） |
+| 0x080B9356 / 0x080B969E | 两处常量池取 `0x0824880F`（= 0x080B93B4 / 0x080B96F8） |
+| 0x081522A8 | 运输层发送原语（`[u16 len][u8 type][data]` → 0x0815C700 / 0x0815988C / 0x0815C770） |
+| 0x0814872A..94 | L1 信封组包：`F0F0F0F1 00 00 00 LEN text\0 extra`（LEN ≤ 60，总 ≤ 1024） |
+| 0x08149774 | `bt_notify_parse_header`：滑动扫魔数；0x081497E2 找不到就全丢 |
+| 0x08149834 | `ctx[0x438] > 60` → `error,cmd len too long!` + 丢 8 字节 |
+| 0x08149608 | `bt_notify_parse_cmd`：负载 → ctx+0x43C，`cmd_buf_plain` = ctx+0x441 |
+| 0x08147F70 | `bt_notify_parse_data_header`：命令字表 0x08287B78 = DATA/SYNC/ACKY/ACKN/VERN |
+| 0x0814971A | `REQV`（0x08287552）是 SYNC 的**参数**而非命令字 |
+| 0x08149518 | `DATA<n>` = 分片重组：`ctx[0x28]=n`、`ctx[0x2C]` 累加，未满停在 state=2 |
+| 0x080AF3A6 | `_mmi_bt_recv_cb` 回调注册（指针常量 0x080AF3DC = 0x080AC4C5） |
+| 0x080AC51A | G1：`strcmp(receiver_id,"band_receiver")` 失败即静默 return |
+| 0x080AC57C | G2：`data_len > 120` 即静默 return |
+| 0x080AC594 | G3：`(data[0]&0xF0) != 0xA0` → `Sync header error!` |
+| 0x080AC5D6 | G4：累加和校验（Σ data[0..len-2] vs data[len-1]） |
+| 0x080AC52E..578 | 握手应答：`sprintf("%s %s 0 %d band_shaker",…)` → 线上 51 字节信封 |
+| 0x080AC598 | 帧长 = `data[5] + 6`（更正 §3 的"帧长-7"） |
