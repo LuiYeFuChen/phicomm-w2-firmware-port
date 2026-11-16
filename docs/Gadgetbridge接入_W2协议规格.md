@@ -485,6 +485,66 @@ L1.5 的数据区必须以 0xA0 开头、长度 ≤ 120、末字节 = 前面所�
 【未】`band_receiver` 这个 token 究竟位于附加段（作为 L2 帧前的 ASCII 前缀 `band_receiver 0 <len> `），
 还是由 L1 组装完成时按注册名补齐 —— 这两种情况线上字节不同，见 §7.7 第 1/2 步判别。
 
+#### 7.4.4 ★ 决定性证据：回调触发点的三个实参【证】
+
+把 `[ctx+0x108]` 这个回调槽的**读取点**找出来，衔接规则就闭合了（team-lead 提示 0x080AF3DC 结构后定位）：
+
+```
+0x080AF1A6  ldr r3,[pc,#36] @ 0x080AF1CC   → 0x1039BFAC     ; ctx 全局基址
+0x080AF1A8  ldrh.w r2,[r6,#0x82E]                            ; arg2 = data_len (u16)
+0x080AF1AC  ldr.w r3,[r3,#0x108]                             ; r3 = _mmi_bt_recv_cb
+0x080AF1B0  add.w r0, r6, #24   (0x18)                       ; arg0 = ctx+0x18  → receiver_id 字符串
+0x080AF1B4  add.w r1, r6, #44   (0x2C)                       ; arg1 = ctx+0x2C  → data（负载）
+0x080AF1B8  blx r3                                           ; _mmi_bt_recv_cb(arg0, arg1, arg2)
+```
+
+**结论 A**：`_mmi_bt_recv_cb` 的 `receiver_id` 是 **ctx+0x18 处的一块 ASCII 缓冲**（其后 0x2C-0x18=20 字节，
+足够放 `band_receiver\0`），`data` 是 **ctx+0x2C**，长度取 **ctx+0x82E 的 u16**。
+即：**运输层已经先把文本头拆好、把 receiver 名写进 ctx+0x18，才调业务层**——
+所以业务层里看不到任何 `sscanf`/`strtok`，G1 只是一次 `strcmp`。
+
+**结论 B（设备→手机的规范帧）**：`0x080AC434(ptr, len)` 是通用发送器，逐字节可复原：
+
+```
+0x080AC43C  memset(sp+0x44, 0, 250) ; memset(sp+0x10, 0, 50)
+0x080AC45A  sprintf(sp+0x10, "%s %s 0 %d ", "band_sender", "band_receiver", len)   ; 格式串 0x0823F5B5
+0x080AC46C  memcpy(sp+0x44,      sp+0x10, strlen)          ; 头
+0x080AC472  memcpy(sp+0x44+hdr,  ptr,     len)             ; 负载
+0x080AC486  0x08148954(chnl, sp+0x44, hdr+len, 1)          ; 套 L1 信封发出
+```
+
+所以设备发出的每一帧都是：
+
+```
+F0 F0 F0 F1 | 00 00 00 LEN | "<from> <to> 0 <datalen> " + <payload> | 00
+LEN = strlen("<from> <to> 0 <datalen> ") + datalen + 1
+```
+
+握手包代入：`"band_sender band_receiver 0 11 "`（31）+ `"band_shaker"`（11）= 42，+1 = **0x2B** ——
+与 §7.4.2 独立算出的 51 字节总长完全吻合，**双向互证成立**。
+
+**结论 C（把 A、B 拼起来 → 上行必须镜像下行）**：
+手机要发的就是**同一套字节**，只是 `<from>` 换成手机侧标识：
+
+```
+F0 F0 F0 F1 | 00 00 00 LEN | "<X> band_receiver 0 11 band_shaker" | 00
+```
+
+- 第 2 个字段必须是 `band_receiver` → 过 G1（arg0 = 该字段）；
+- 负载（`ctx+0x2C` 起）= `band_shaker` → 命中 0x080AC52C 的握手分支；
+- 取 `<X> = band_sender`（11 字符）时，LEN = 0x2B，**与设备自己发出的帧逐字节相同** ——
+  也就是说：**把刚收到的 51 字节原样写回 0x2AA1，就是最正确的握手包**。
+
+> 反过来说，上一轮那句 `F0F0F0F1 00 00 00 0C "band_shaker\0"` 的第一个字段就是 `band_shaker`，
+> `ctx+0x18` 里会是 `"band_shaker"` ≠ `"band_receiver"` → 在 **G1（0x080AC51E）** 就被静默 return 了。
+> 这是"写什么都能收到 `ios indication` 但永远没有业务应答"的完整解释。
+
+【未】L1 还有一条 `ctx[1] != 0` 的旁路（0x08149652 → 0x08148028），走它时**不查 5 字符命令字表**，
+而是拿整段文本去跟 `ctx+0x880` 起的**10 槽 × 32 字节注册名表**做 `strcmp`（0x0814805C~0x0814807E，
+槽结构：`+0x00` 名 A、`+0x05` 名 B、`+0x1C` 有效标志）。DOGP 通道注册了 `band_sender`/`band_receiver`
+（0x080AF3A8~0x080AF3B8 → `0x081484DC(0, "band_sender", 0x080AEFC9)`），所以正常应走这条旁路。
+**它与 `DATA<n>` 主路径哪个生效，决定了 §7.4.3 的 `DATA` 前缀是否必需** —— §7.7 第 1/2 步就是为了区分这两者。
+
 ---
 
 ### 7.5 上一轮 6 种组合为什么全灭（逐条定位）
@@ -520,7 +580,8 @@ L1.5 的数据区必须以 0xA0 开头、长度 ≤ 120、末字节 = 前面所�
 
 | # | 动作 | 判定（通过 / 失败） |
 |---|---|---|
-| 1 | 向 0x2AA1 发 `F0F0F0F1 00 00 00 0C "band_shaker\0"`，**抓全 60s 内所有 notify 并打印 hex** | 通过：出现 `F0 F0 F0 F1 … "band_sender band_receiver 0 11 band_shaker"`（51B）。失败：仍只有 `ios indication` → 说明 G1 的 receiver_id 不由数据段提供，改试第 2 步 |
+| **0** | **先抓一份完整 notify**：连上后随便写 1 字节，把 `ios indication` 之后**所有** 60s 内 notify 全 hex dump（上一轮可能只记了第一条） | 若其实早就收到过 `F0 F0 F0 F1 … band_shaker` → 握手本来就通了，直接跳到第 5 步 |
+| **1** | **回环测试（最省事、信息量最大）**：把设备自己发的那 51 字节原样写回 0x2AA1：`F0 F0 F0 F1 00 00 00 2B "band_sender band_receiver 0 11 band_shaker\0"` | 通过：收到同样的 51 字节（可能再来一条）→ **G1 已过，L1.5 全通**，可直发第 5 步；失败：静默 → 说明 L1 走的是 `DATA<n>` 主路径而非注册名旁路，转第 2 步 |
 | 2 | 发 `F0F0F0F1` + `00 00 00 13` + `"DATA14 band_receiver\0"`（LEN=19，总 27 字节） | 通过：收到 `band_shaker` 应答 → 数据段布局 = `DATA<n><ASCII 路由头>`；失败：静默 → 路由头在附加段 |
 | 3 | 发两段式：文本 = `DATA<23>` + NUL，附加段 = `band_receiver 0 0 `（共 23B 计入总长） | 通过：收 `band_shaker` 应答 → 确认"文本"NUL 后跟 ASCII 路由头；失败：换 `band_shaker` 作路由头重试 |
 | 4 | 在 3 通过的基础上，附加段改为 `band_receiver 0 11 band_shaker`（无 0xA0） | 通过：收 `band_shaker` 应答 → 说明 **握手走 ASCII 数据段、与 0xA0 无关**，可先完成握手再发帧 |
@@ -597,3 +658,8 @@ default → 0x080AD9D8
 | 0x080AC5D6 | G4：累加和校验（Σ data[0..len-2] vs data[len-1]） |
 | 0x080AC52E..578 | 握手应答：`sprintf("%s %s 0 %d band_shaker",…)` → 线上 51 字节信封 |
 | 0x080AC598 | 帧长 = `data[5] + 6`（更正 §3 的"帧长-7"） |
+| **0x080AF1AC / 0x080AF1B8** | **★ 回调触发点**：`ldr r3,[0x1039BFAC,#0x108]` 后 `blx r3`，实参 = `ctx+0x18`(receiver_id) / `ctx+0x2C`(data) / `u16[ctx+0x82E]`(len) — §7.4.4 结论 A |
+| **0x080AC434~0x080AC486** | **★ 通用发送器**：`sprintf("%s %s 0 %d ","band_sender","band_receiver",len)` + 负载 → 0x08148954 套信封 — §7.4.4 结论 B |
+| 0x0823F5B5 | 格式串 `%s %s 0 %d `（设备→手机文本头，全片仅 1 处引用 = 0x080AC4AC） |
+| 0x08148028 / 0x0814805C~7E | L1 `ctx[1]!=0` 旁路：拿整段文本与 `ctx+0x880` 起 10 槽 × 32B 注册名表 `strcmp`；槽 = `+0x00` 名 A / `+0x05` 名 B / `+0x1C` 有效标志 |
+| 0x081484DC / 0x080AF3A8~B8 | 通道注册：`(0, "band_sender", 0x080AEFC9)`；回调槽写 `[ctx+0x108]` |
