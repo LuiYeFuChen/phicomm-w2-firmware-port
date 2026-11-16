@@ -993,6 +993,111 @@ F0F0F0F100000025455843442062616E645F73656E6465722062616E645F72656365697665722030
 
 ---
 
+### 7.14 二维码 / 配对态是否影响业务层（Q1~Q4 定案）【证】
+
+> 结论先给：**不影响**。`qrcode_flag` 全片只有 3 处引用，且**没有一处**出现在
+> `0x080B9xxx`(DOGP 适配) / `0x08147xxx`(bt_notify) / `0x080ACxxx`(mmi_bt) 这三个业务链函数区。
+> 未绑定态与已绑定态下，主机要发的报文**完全相同**。
+
+#### 7.14.1 Q1 · `QRCODE_TEXT` 的构成 —— **不带任何 token**【证】
+
+文本生成器 = **`0x080CB47C`**（输出缓冲 r0，容量 100），由绑定页 `0x081405CE bl 0x80CB47C` 调用。
+
+```
+0x080CB4C2  nv_read(group="BT"(0x081F9BB0), key="ble_address"(0x0824E57F), buf=sp+0x28, size=20)
+0x080CB4CE  if (ret != 0) goto 失败分支
+成功分支 0x080CB4E0~0x080CB4EC  把 20 字节拷到 sp+0x3C
+0x080CB4EE  sprintf(out, 100, "%s%s%s%s",
+                    "PhicommW2-"(0x08251B9F),
+                    <ble_address 20B>,
+                    "-"(0x082AE71A),
+                    <sp+0x50 的运行时信息串>)
+失败分支 0x080CB508  sprintf(out, 100, "%s%s%s%s",
+                    "PhicommW2-", "000000000000"(0x08251BAA), "-", <同上>)
+           0x080CB51E  打 "**getPhiBLEAddress failed**, QRCODE_TEXT=%s"(0x08251BB7)
+```
+
+- 全程只有 **`%s` 拼接**：没有 hash / HMAC / 随机数 / 时间戳 / 递增计数；
+- 唯一的外部输入是 **NVM 里的 `ble_address`**（设备自己的 BLE 地址），读失败时用 `"000000000000"` 兜底
+   —— **兜底值可预测**，进一步说明这里没有认证语义；
+- 前 4 个 `%s` 已完全确定，第 4 段（`sp+0x50`）由 `0x080CB4B2 sprintf(sp+0x50, 1024, "%s:%s:%s:%s:%s:%s\r\n%s\r\n%s\r\n", …)` 用 8 个 **RAM 指针（0x100AF2B9/2BE/2C1/2CC/2D0/2DB/295/298）** 拼出，是设备运行期信息（版本/型号一类）。【未】这 8 个 RAM 槽的具体内容（运行时才填，静态 dump 不到）。
+
+**结论**：二维码内容 ≈ `PhicommW2-<BLE地址>-<设备信息串>`，**无 token**。
+⇒ 协议侧没有扫码认证环节，**Gadgetbridge 方案不受影响**；扫码只是 App 用来获取 MAC 完成经典的"按地址连接+绑定"。
+
+#### 7.14.2 Q2 · `qrcode_flag` 语义 —— **"二维码图已生成过"的 UI 缓存标志**【证】
+
+RAM 影子字节 = **`0x103DB014`**（与 `0x103DB010`/`0x103DB011` 组成一个 flags 小结构）。
+
+- **getter `0x080C59A0`**：`ldrb r0,[0x103DB014]; bx lr`（0x080C59A8 是字面量）
+- **setter `0x080C59AC(v)`**：`if (RAM[0x103DB014] != v) { RAM[...] = v; log("qrcodeflag", v); }`（0x080C59B0~B8，日志键 0x0824F752）
+- **NVM 持久化**：phi_nv 初始化里 `nv_read("qrcodeflag", &RAM[0x103DB014], &size)`，
+  失败打 `phi_nv: init read QRCode Flag failed`（0x0824FB52，引用点 0x080C6440），
+  成功打 `phi_nv: result = %d, qrcode_flag = %d, size = %d`（0x0824FAF9，引用点 0x080C6464）
+
+**`0x103DB014` 全片 dword 引用只有 3 处**：getter(0x080C59A8)、setter(0x080C59CC)、phi_nv init(0x080C6438)。
+
+**写入时机（唯一两处）**：
+| 地址 | 值 | 场景 |
+|---|---|---|
+| **0x081405F6** `movs r0,#1; bl 0x80C59AC` | **1** | 绑定页 `generatorQRcode` 生成完二维码位图之后 |
+| **0x080C6C50** `movs r0,#0; bl 0x80C59AC` | **0** | phi_nv 解绑流程（紧邻 `"phi_nv: Unbind device successfully, nv already clear."` 0x0824F7AB） |
+
+**读取处（全部是 UI，共 7 处）**：`0x08132336`、`0x08132FE8`、`0x08133078`、`0x081333F2`（页面跳转，形如
+`if (get_qrcodeflag()) { 0x0817741C(); 0x080D692C(); }`）、`0x081405B4`（绑定页：标志为 1 且
+`QRcode/BindQRcode.bmp` 已存在则跳过重建，`0x080CB158` 是文件存在检查）、`0x08142BC0`、`0x08142C9E`。
+
+**出厂值**：解绑会显式写 0，且初次失败走"读不到就保持 RAM 默认 0"，
+所以**未绑定新机 `qrcode_flag = 0`**（第一次进绑定页生成二维码后被置 1）。【推】
+
+#### 7.14.3 Q3 · 配对态是否影响 BLE —— **没有**【证】
+
+- 绑定页 `0x081405B2~0x081405FC` 只做三件事：读 `qrcodeflag` → 生成文本/位图 → 置 `qrcodeflag=1`。
+  没有任何 `bt_gap_*`（adv 参数）、没有写 `bt_notify`/`mmi_bt` 的 ctx、没有写连接参数。
+- `qrcodeflag` 的 7 个读取点全在 `0x08132xxx / 0x08140xxx / 0x08142xxx`（LVGL 页面层），
+  **没有一处**在业务链的三个区间里。
+- 因此 §7.10 的 `ctx[1]` 旁路条件**不是**由配对态决定的：
+  `ctx[1]` 是 bt_notify 通道上下文的"按注册名路由"开关，
+  已被确认的写点是 **`0x08148A82 strb r4(=0),[r3,#1]`** —— 通道复位/连接重建时**清零**
+  （同一段 0x08148A80~96 把 ctx[0x0C]、ctx[0x434]、ctx[4]/[5]/[6] 一起清）。
+  【未】谁把它置 1（静态只在 0x08148000-0x0814A000 找到这一处真实写入）。
+  **反证**：官方 App 能正常绑定使用 ⇒ 该路径在真实会话里必然可达 ⇒ `ctx[1]` 运行期为非 0
+  ⇒ 走的是 `0x0814965E` 名字表路由（即 §7.13 的 `EXCD`），而不是 5 命令字路径。
+
+#### 7.14.4 Q4 · `@PHICOMM_3C` —— **FOTA 升级包文件名前缀，与 BLE 无关**【证】
+
+`0x0823A56C` 位于 **`[DL]`（download/FOTA）字符串簇**：
+```
+0823A54F 'FT_NVDM_GROUP'   0823A55D 'DOWNLOAD_COUNT'   0823A56C '@PHICOMM_3C'
+0823A578 '12345678'        0823A581 'emmc_data.bin'    0823A58F 'expand fota file error'
+```
+引用点 `0x080A2D70`（字面量池）所在函数调用 `0x080A2B24`，属固件下载模块。
+⇒ **不是广播名、不是服务名**，是 OTA 包/文件的命名前缀。
+
+BLE 侧的名字在同一批的 **BLE_APP 簇**：`PHICOMM_WATCH_XX`（`0x082412D6`，邻 `BLE_SP_DTX`/`BLE_APP`/`BT_APP`/`ble gap read rssi event`）
+—— 这才是广播/设备名来源（模板，实际值可能被 NVDM 覆盖）。
+
+#### 7.14.5 结论：未绑定/已绑定态要发的报文是否不同？
+
+**不同，但差异只在"绑定"这条命令的应答上，不在链路层。**
+
+| 层面 | 是否受配对态影响 | 依据 |
+|---|---|---|
+| GATT 布局 / CCCD / MTU | 否 | §1、§7.6 |
+| L1 信封（`F0F0F0F1`） | 否 | §7.4.1 |
+| 名字表路由（`EXCD`） | 否 | §7.12、本 §7.14.3 |
+| `_mmi_bt_recv_cb` G1~G4 | 否 | §7.4.2 |
+| **cmdID=0x01 的业务应答** | **是** | `0x080ADA04`：`"Device haven't been bound."` / `"Got bind request from app, user id = %d"` / `"The user id is valid, save it."` / `"The user id is invalid"` / `"Device DEBOUND msg"` / `"Got login request, user_id = %d, cur id = %d"` / `"The user id is matched, Login done."` / `"The user id is NOT matched, Login failed."`（0x0823FC51~0x0823FEB1） |
+
+⇒ **未绑定态要过业务层 G1，不需要任何额外报文或参数**。握手（`EXCD` + `band_receiver` + `band_shaker`）
+在两种状态下走的是同一段代码；绑定态只改变 cmdID=1 的返回文本。
+
+> 真机上"配对态也失败"因此**不是配对态造成的**，而仍是 §7.12 那个原因：
+> 之前所有包用的命令字是 `DATA`/`SYNC`，在 `0x08148028` 就 return 0，从未进入切分器。
+> **请用 §7.13 的 `EXCD` 版 H1 再验一次**；判定看 `[BTnotify]PARSE EXCD`（0x082874C6）是否出现。
+
+---
+
 ## 附录 A：subcmd TBH 全表（0x080ACE16，本轮解析【证】）
 
 索引 = subcmd - 1，范围 0..48（subcmd 0x01..0x31）：
