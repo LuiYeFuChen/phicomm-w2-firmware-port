@@ -83,7 +83,7 @@ TAG_DEFAULT = 1
 PROBE_TIMEOUT = 0.3        # 单次 read 超时（秒）
 PROBE_RETRY = 2            # 空读重试次数
 PROBE_GAP = 0.12           # 每组之间 sleep（秒），避免把设备打爆
-PROBE_ABORT_EMPTY = 5      # 连续空读超过这个数就判定设备异常并停止
+PROBE_ABORT_EMPTY = 10     # 连续空读超过这个数就判定设备异常并停止（原 5，真机误中止过）
 
 #: 已知响应帧的 cmdid → 语义（只收录抓包里能对上的）
 RESP_CMDS = {
@@ -862,6 +862,291 @@ def dry_run_probe(uid: int = 0, verbose: bool = True) -> int:
 
 
 # ---------------------------------------------------------------------------
+# 真机重放回归（--replay）：按官方抓包顺序重放 24 条，与 replay_results.json 比对
+# ---------------------------------------------------------------------------
+
+REPLAY_FILE = "replay_results.json"
+REPLAY_GAP = 0.12          # 重放时每条之间 sleep（秒）
+
+#: 重放比对结论。真机状态会变（payload 是实时数据），所以不能要求逐字节相同。
+VERDICT_SAME = "SAME"      # 长度与信封文本都一致
+VERDICT_OK = "OK"          # 都非空、帧校验通过（数据本身不同）
+VERDICT_DIFF = "DIFF"      # 都非空但长度/文本不同（仍可用，仅记录）
+VERDICT_MISS = "MISS"      # 期望有回包，实际空读 —— 回归失败
+VERDICT_EXTRA = "EXTRA"    # 期望空读，实际有回包（行为变化，仅记录）
+VERDICT_ERR = "ERR"        # 发送/读取异常 —— 回归失败
+
+
+@dataclass
+class ReplayItem:
+    """重放计划里的一条。"""
+    idx: int
+    sent_hex: str
+    expect_len: int = -1
+    expect_text: str = ""
+
+    @property
+    def sent_len(self) -> int:
+        return len(self.sent_hex) // 2
+
+
+def load_replay_plan(capture_name: str = "capture_writes.json",
+                     replay_name: str = REPLAY_FILE) -> Tuple[List[ReplayItem], str]:
+    """加载重放计划：以抓包写入为准，用 replay_results.json 补期望值。
+
+    Returns:
+        (计划列表, 错误信息)。错误信息为空表示一切正常。
+    """
+    writes = _load_capture(capture_name)
+    if not writes:
+        return [], "找不到 %s（重放需要官方抓包）" % capture_name
+    results = _load_capture(replay_name)
+    by_idx = {}
+    for row in results:
+        try:
+            by_idx[int(row.get("idx", -1))] = row
+        except (TypeError, ValueError):
+            continue
+    plan: List[ReplayItem] = []
+    for i, hexstr in enumerate(writes):
+        item = ReplayItem(idx=i, sent_hex=hexstr.lower())
+        row = by_idx.get(i)
+        if row:
+            item.expect_len = int(row.get("resp_len", -1))
+            resp = row.get("resp") or ""
+            if resp:
+                info = parse_response(bytes.fromhex(resp))
+                item.expect_text = info["texts"][0] if info["texts"] else ""
+        plan.append(item)
+    return plan, ("" if results else "缺少 %s，比对将退化为「只报长度」" % replay_name)
+
+
+def _parse_idx_list(text: str) -> Tuple[int, ...]:
+    """把 "4,5,12" 解析成 (4, 5, 12)；空串返回空元组。"""
+    out = []
+    for part in (text or "").split(","):
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            out.append(int(part, 0))
+        except ValueError:
+            raise ValueError("--replay-skip 只接受整数列表，收到 %r" % part)
+    return tuple(out)
+
+
+def judge_replay(item: ReplayItem, raw: bytes) -> Tuple[str, str]:
+    """判定一条重放结果。
+
+    Args:
+        item: 期望值。
+        raw: 实际读到的字节。
+
+    Returns:
+        (结论码, 说明)。结论码见 VERDICT_*。
+    """
+    got_len = len(raw)
+    expect_has = item.expect_len > 0
+    got_has = got_len > 0
+    if not expect_has and not got_has:
+        return VERDICT_SAME, "两侧都空读（官方亦如此）"
+    if expect_has and not got_has:
+        return VERDICT_MISS, "期望 %d B，实际空读" % item.expect_len
+    if not expect_has and got_has:
+        return VERDICT_EXTRA, "期望空读，实际 %d B" % got_len
+    info = parse_response(raw)
+    text = info["texts"][0] if info["texts"] else ""
+    parsed = info["parsed"]
+    if parsed is not None and not parsed["ok"]:
+        return VERDICT_ERR, "帧校验和错（%02X≠%02X）" % (parsed["chksum"], parsed["expect"])
+    if got_len == item.expect_len and text == item.expect_text:
+        return VERDICT_SAME, "%d B `%s`" % (got_len, text)
+    if parsed is not None:
+        return VERDICT_OK, ("%d B `%s` cmd=%02X（期望 %d B `%s`，数据不同属正常）"
+                            % (got_len, text, parsed["cmdid"], item.expect_len, item.expect_text))
+    return VERDICT_DIFF, "%d B `%s`（期望 %d B `%s`）" % (got_len, text, item.expect_len,
+                                                         item.expect_text)
+
+
+def check_replay_offline(capture_name: str = "capture_writes.json",
+                         replay_name: str = REPLAY_FILE) -> int:
+    """`--replay --dry-run`：不连设备，只做结构自检 + 打印重放计划。"""
+    plan, warn = load_replay_plan(capture_name, replay_name)
+    lines: List[str] = []
+    fails = 0
+
+    def emit(ok: bool, name: str, detail: str = "") -> None:
+        nonlocal fails
+        if not ok:
+            fails += 1
+        lines.append("[%s] %-40s %s" % ("PASS" if ok else "FAIL", name, detail))
+
+    print("=" * 78)
+    print("重放结构自检（不连设备）")
+    print("=" * 78)
+    if warn:
+        print("⚠ " + warn)
+    emit(bool(plan), "抓包写入可加载", "%d 条" % len(plan))
+    if not plan:
+        for line in lines:
+            print(line)
+        return 1
+    with_resp = sum(1 for it in plan if it.expect_len > 0)
+    emit(with_resp > 0, "期望回包条目", "%d 条有回包 / %d 条空读" % (with_resp, len(plan) - with_resp))
+
+    print("\n%-3s %-4s %-5s %-12s %s" % ("idx", "sent", "resp", "期望文本", "结论"))
+    for it in plan:
+        try:
+            ok = bytes.fromhex(it.sent_hex)[:4] == MAGIC
+        except ValueError:
+            ok = False
+        emit(ok, "W%02d 发送帧是合法信封" % it.idx, "%d B" % it.sent_len)
+        print("%-3d %-4d %-5s %-12s %s" % (
+            it.idx, it.sent_len,
+            str(it.expect_len) if it.expect_len >= 0 else "?",
+            it.expect_text or "<空读>",
+            "信封合法" if ok else "!! 非法"))
+
+    # 用录制的真实回包反过来考 judge_replay()：期望与输入同源，结论必须是 SAME/EXTRA
+    results = _load_capture(replay_name)
+    judged = 0
+    for row in results:
+        idx = int(row.get("idx", -1))
+        if not (0 <= idx < len(plan)):
+            continue
+        resp = row.get("resp") or ""
+        got = bytes.fromhex(resp) if resp else b""
+        code, detail = judge_replay(plan[idx], got)
+        judged += 1
+        emit(code in (VERDICT_SAME, VERDICT_EXTRA), "judge_replay(W%02d) 判定自洽" % idx, code)
+        if code not in (VERDICT_SAME, VERDICT_EXTRA):
+            print("    !! %s %s" % (code, detail))
+
+    # 判定矩阵自检：五种结论各造一个样本，必须判对
+    if results:
+        probe_item = next((it for it in plan if it.expect_len > 0), None)
+        by_idx = {int(r.get("idx", -1)): r for r in results}
+        good = b""
+        if probe_item is not None:
+            rec = by_idx.get(probe_item.idx) or {}
+            good = bytes.fromhex(rec.get("resp") or "")
+        empty_item = next((it for it in plan if it.expect_len == 0), None)
+        if probe_item and good:
+            emit(judge_replay(probe_item, good)[0] == VERDICT_SAME,
+                 "判定矩阵 SAME", "录制回包应判 SAME")
+            # 只有带 0xA0 帧的回包才有累加和，挑一条 EXCD 的来做 ERR
+            frame_item = next((it for it in plan if it.expect_text.startswith("EXCD")
+                               and it.expect_len > 0), None)
+            if frame_item is not None:
+                rec2 = by_idx.get(frame_item.idx) or {}
+                frame_raw = bytes.fromhex(rec2.get("resp") or "")
+                corrupt = bytearray(frame_raw)
+                corrupt[-1] ^= 0xFF
+                emit(judge_replay(frame_item, bytes(corrupt))[0] == VERDICT_ERR,
+                     "判定矩阵 ERR", "翻转帧校验字节应判 ERR")
+            emit(judge_replay(probe_item, b"")[0] == VERDICT_MISS,
+                 "判定矩阵 MISS", "期望有回包却空读应判 MISS")
+        if empty_item and good:
+            emit(judge_replay(empty_item, good)[0] == VERDICT_EXTRA,
+                 "判定矩阵 EXTRA", "期望空读却有回包应判 EXTRA")
+
+    print()
+    for line in lines:
+        print(line)
+    print("\n" + "-" * 78)
+    print("结构自检：%d 项（含 %d 条 judge_replay 自洽），%d 项 FAIL；"
+          "计划重放 %d 条（预计 %.1f s）"
+          % (len(lines), judged, fails, len(plan), len(plan) * REPLAY_GAP))
+    print("-" * 78)
+    return 0 if fails == 0 else 1
+
+
+async def run_replay(addr: str, out_path: str = "replay_live.json",
+                     capture_name: str = "capture_writes.json",
+                     replay_name: str = REPLAY_FILE,
+                     upto: int = 0, skip: Sequence[int] = ()) -> int:
+    """真机重放：按抓包顺序发 24 条，逐条与 replay_results.json 比对。
+
+    Returns:
+        0 = 没有 MISS/ERR（允许 SAME/OK/DIFF/EXTRA）；1 = 有回归；2 = 连接失败。
+    """
+    plan, warn = load_replay_plan(capture_name, replay_name)
+    if not plan:
+        print(warn or "无可重放内容", file=sys.stderr)
+        return 2
+    if upto > 0:
+        plan = plan[:upto]
+    if skip:
+        skip_set = set(skip)
+        plan = [it for it in plan if it.idx not in skip_set]
+    if warn:
+        print("⚠ " + warn)
+    if upto or skip:
+        print("（消融模式：实际发送 %d 条：%s）"
+              % (len(plan), ",".join("W%02d" % it.idx for it in plan)))
+
+    cli = W2Client(addr, verbose=False)
+    try:
+        await cli.connect()
+    except Exception as exc:  # noqa: BLE001
+        print("连接失败：%s" % exc, file=sys.stderr)
+        return 2
+
+    rows: List[dict] = []
+    print("=" * 78)
+    print("%-3s %-4s %-5s %-9s %s" % ("idx", "sent", "resp", "结论", "说明"))
+    print("=" * 78)
+    try:
+        for it in plan:
+            raw = b""
+            err = ""
+            try:
+                raw = await cli.write_read_short(bytes.fromhex(it.sent_hex),
+                                                 timeout=0.6, retries=2)
+            except Exception as exc:  # noqa: BLE001
+                err = "%s: %s" % (type(exc).__name__, exc)
+            if err:
+                code, detail = VERDICT_ERR, err
+            else:
+                code, detail = judge_replay(it, raw)
+            rows.append({
+                "idx": it.idx,
+                "sent_len": it.sent_len,
+                "sent": it.sent_hex,
+                "resp_len": len(raw),
+                "resp": raw.hex(),
+                "expect_len": it.expect_len,
+                "expect_text": it.expect_text,
+                "verdict": code,
+                "detail": detail,
+            })
+            print("%-3d %-4d %-5d %-9s %s" % (it.idx, it.sent_len, len(raw), code, detail))
+            await asyncio.sleep(REPLAY_GAP)
+    finally:
+        try:
+            await cli.disconnect()
+        except Exception:  # noqa: BLE001
+            pass
+
+    counts = {}
+    for r in rows:
+        counts[r["verdict"]] = counts.get(r["verdict"], 0) + 1
+    bad = counts.get(VERDICT_MISS, 0) + counts.get(VERDICT_ERR, 0)
+    print("\n" + "-" * 78)
+    print("汇总：" + "，".join("%s=%d" % (k, counts[k]) for k in
+                              (VERDICT_SAME, VERDICT_OK, VERDICT_DIFF,
+                               VERDICT_EXTRA, VERDICT_MISS, VERDICT_ERR) if k in counts))
+    print("通过率：%d/%d 非空回包一致（MISS/ERR 视为回归）"
+          % (len(rows) - bad, len(rows)))
+    print("-" * 78)
+
+    with open(out_path, "w", encoding="utf-8") as fh:
+        json.dump(rows, fh, ensure_ascii=False, indent=2)
+    print("本次实际结果已写入 %s" % out_path)
+    return 0 if bad == 0 else 1
+
+
+# ---------------------------------------------------------------------------
 # 自测：与抓包逐字节比对
 # ---------------------------------------------------------------------------
 
@@ -1074,10 +1359,22 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         help="探测前置 bind 用的用户 id（0 = 跳过 bind）")
     parser.add_argument("--report", default="probe_report.md",
                         help="探测报告输出路径（默认 probe_report.md）")
+    parser.add_argument("--replay", action="store_true",
+                        help="按官方抓包顺序重放 24 条，与 replay_results.json 比对")
+    parser.add_argument("--replay-out", default="replay_live.json",
+                        help="重放实际结果输出路径（默认 replay_live.json）")
+    parser.add_argument("--replay-upto", type=int, default=0, metavar="N",
+                        help="只重放前 N 条（bootstrap 消融用）")
+    parser.add_argument("--replay-skip", default="", metavar="4,5",
+                        help="跳过指定 idx，逗号分隔（bootstrap 消融用）")
     args = parser.parse_args(argv)
 
     probe = args.probe or args.probe_dry_run or args.dry_run
     dry = args.dry_run or args.probe_dry_run
+
+    # 0) 重放 + 干跑：只做结构自检
+    if args.replay and dry:
+        return check_replay_offline()
 
     # 1) 探测 + 干跑：不连设备
     if probe and dry:
@@ -1094,6 +1391,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return run_demo()
 
     try:
+        if args.replay:
+            return asyncio.run(run_replay(args.addr, args.replay_out,
+                                          upto=args.replay_upto,
+                                          skip=_parse_idx_list(args.replay_skip)))
         if probe:
             return asyncio.run(run_probe(args.addr, args.report, uid=args.uid))
         return asyncio.run(run_live(args.addr, args.all))
@@ -1102,7 +1403,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 2
     except Exception as exc:  # noqa: BLE001 - 真机环境异常一律打印后回退到 demo
         print("真机连接失败：%s" % exc, file=sys.stderr)
-        if probe:
+        if probe or args.replay:
             return 2
         print("回退到 --demo 模式\n", file=sys.stderr)
         return run_demo()
