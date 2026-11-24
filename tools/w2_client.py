@@ -349,11 +349,16 @@ class W2Client:
       * 每次 read 可能在一次调用里带回多个信封，需要循环读到「帧长满足」为止。
     """
 
+    #: 首条命令的 read 重试次数（真机 W0 偶发首次空读，见 docs §2 超时表）
+    FIRST_READ_RETRY = 3
+    FIRST_READ_TIMEOUT = 0.5
+
     def __init__(self, addr: str, timeout: float = 8.0, verbose: bool = True) -> None:
         self.addr = addr
         self.timeout = timeout
         self.verbose = verbose
         self._client = None            # bleak.BleakClient
+        self._first_done = False       # 首条命令是否已拿到过回包
         self.last_raw = b""
         self.last_frame: Optional[dict] = None
 
@@ -389,8 +394,21 @@ class W2Client:
             raise RuntimeError("未连接：先 await connect()")
         await self._client.write_gatt_char(CHAR_TX_UUID, pkt, response=True)
         raw = b""
-        for _ in range(4):  # 极少数长响应需要两次 read
-            chunk = bytes(await self._client.read_gatt_char(CHAR_RX_UUID))
+        # 首条命令（W0）真机上偶发首次 read 空读，必须放宽超时并多重试
+        first = not self._first_done
+        for _ in range(self.FIRST_READ_RETRY if first else 4):
+            try:
+                if first:
+                    chunk = bytes(await asyncio.wait_for(
+                        self._client.read_gatt_char(CHAR_RX_UUID),
+                        timeout=self.FIRST_READ_TIMEOUT))
+                else:
+                    chunk = bytes(await self._client.read_gatt_char(CHAR_RX_UUID))
+            except asyncio.TimeoutError:
+                chunk = b""
+            if first and not chunk:
+                await asyncio.sleep(0.02)
+                continue
             if not chunk:
                 break
             raw += chunk
@@ -406,6 +424,8 @@ class W2Client:
             await asyncio.sleep(0.02)
         self.last_raw = raw
         self.last_frame = parse_response(raw)["parsed"]
+        if raw:
+            self._first_done = True
         return raw
 
     async def send_frame(self, cmd: int, payload: bytes, tag: int = TAG_DEFAULT) -> dict:
@@ -486,9 +506,14 @@ class W2Client:
         payload = build_bind_payload(uid)
         return await self.send_frame(0x01, payload, tag=tag)
 
-    async def login(self, uid: int, tag: int = 2) -> dict:
-        """登录：与 bind 同构，tag 不同（抓包里 1 字节载荷的登录/查询用 tag=2）。"""
-        return await self.send_frame(0x01, build_bind_payload(uid), tag=tag)
+    async def login(self, uid: int, tag: int = 1) -> dict:
+        """登录：cmdid **0x03** + 与 bind 相同的 42 字节载荷（抓包 W3）。
+
+        注意不是 cmd 0x01 —— 抓包 W3 的帧是 `A0 01 01 00 01 2C 03 2A …`，
+        第 7 字节（cmdid）是 0x03。这一条是 bootstrap 的最后一环，
+        **少了它后续数据请求会全部静默**（见 docs 实现方案 §5.0）。
+        """
+        return await self.send_frame(0x03, build_bind_payload(uid), tag=tag)
 
     async def unbind(self, tag: int = 2) -> dict:
         """解绑：cmdid 0x01，载荷一个 0x00。"""
@@ -500,28 +525,43 @@ class W2Client:
             print(msg)
 
 
-def build_bind_payload(uid: int, nick: str = "小米 13", ts: int = 0) -> bytes:
-    """构造 bind/login 的 42 字节载荷（结构与抓包 W2/W3 一致）。
+def build_bind_payload(uid: int, nick: str = "MyPhone   ", ts: int = 0) -> bytes:
+    """构造 bind/login 的 **42 字节**载荷（布局对着抓包 W2/W3 逐字节反解）。
+
+    精确布局（括号内是抓包实测值）::
+
+        偏移 0..7    uid 十进制 ASCII，8 字节（"00000000"）
+        偏移 8..11   00 00 00 00         保留
+        偏移 12..19  8 字节时间戳，大端（0000000000000000）
+        偏移 20..21  76 84               固定
+        偏移 22..41  昵称，**UTF-16BE**，20 字节 = 10 个字符（"MyPhone   "）
 
     Args:
-        uid: 用户 id（十进制 ASCII，抓包为 00000000，右补到 9 位）。
-        nick: 昵称，UTF-16LE 编码，末尾带 0x0020 结尾空格（原样复刻抓包）。
-        ts: 8 字节大端时间戳；默认 0（抓包里 W2/W3 该段为 0，实际时间由 SYNC 提供）。
+        uid: 用户 id，1..8 位十进制；不足 8 位左补 0（补零行为【未】真机验证）。
+        nick: 昵称，UTF-16BE 后补/截到 20 字节。抓包里是 "MyPhone   "（注意尾部空格）。
+        ts: 8 字节大端时间戳；抓包 W2/W3 用的是 0x0000000000000000。
 
     Returns:
         42 字节载荷。
+
+    Raises:
+        ValueError: uid 超出 8 位，或为负数。
     """
+    if uid < 0:
+        raise ValueError("uid 不能为负：%r" % (uid,))
+    uid_str = "%08d" % uid
+    if len(uid_str) > 8:
+        raise ValueError("uid 最多 8 位十进制，收到 %r（%d 位）" % (uid, len(uid_str)))
+
     body = bytearray()
-    body += b"\x01\x2a"                                  # 固定前缀
-    body += ("%09d" % uid).encode("ascii")               # 9 位十进制 uid
-    body += b"\x00\x00\x00\x00"                          # 保留
-    body += (ts & 0xFFFFFFFFFFFFFFFF).to_bytes(8, "big")  # 时间戳
-    body += b"\x76\x84"                                  # 固定
-    body += b"\x00"                                      # 固定
-    body += nick.encode("utf-16-le") + "\u0020".encode("utf-16-le")
-    # 补到 42 字节（抓包实测长度；不足补 0，超出截断）
-    if len(body) < 42:
-        body += b"\x00" * (42 - len(body))
+    body += uid_str.encode("ascii")                       # 0..7
+    body += b"\x00\x00\x00\x00"                        # 8..11 保留
+    body += (ts & 0xFFFFFFFFFFFFFFFF).to_bytes(8, "big")  # 12..19 时间戳
+    body += b"\x76\x84"                                  # 20..21 固定
+    nick_raw = nick.encode("utf-16-be")                   # UTF-16BE
+    if len(nick_raw) > 20:                                # 22..41 昵称，固定 20 字节
+        nick_raw = nick_raw[:20]
+    body += nick_raw + b"\x00" * (20 - len(nick_raw))
     return bytes(body[:42])
 
 
@@ -670,9 +710,17 @@ async def run_probe(addr: str, out_path: str, uid: int = 0,
         if uid:
             try:
                 resp = await cli.bind(uid)
-                print("前置 bind(uid=%d) -> %s" % (uid, " ".join(resp["texts"]) or "<无回包>"))
+                print("前置 bind(uid=%d)  -> %s" % (uid, " ".join(resp["texts"]) or "<无回包>"))
             except Exception as exc:  # noqa: BLE001
                 print("⚠ bind 失败（%s），继续探测" % exc, file=sys.stderr)
+            try:
+                resp = await cli.login(uid)
+                print("前置 login(uid=%d) -> %s" % (uid, " ".join(resp["texts"]) or "<无回包>"))
+            except Exception as exc:  # noqa: BLE001
+                print("⚠ login 失败（%s），继续探测" % exc, file=sys.stderr)
+        else:
+            print("⚠ 未提供 --uid：跳过 bind/login。真机实测缺这两步时数据请求会**全部静默**，"
+                  "探测结果将没有意义，请带 --uid 重跑。", file=sys.stderr)
 
         # ---- 探测主体 ----
         total = len(PROBE_CMDS) * len(PROBE_TYPES)
@@ -868,6 +916,11 @@ def dry_run_probe(uid: int = 0, verbose: bool = True) -> int:
 REPLAY_FILE = "replay_results.json"
 REPLAY_GAP = 0.12          # 重放时每条之间 sleep（秒）
 
+#: 真机消融确定的最小 bootstrap 集（W0/W1/W2/W3）+ 判据帧（W13）
+#: 依据 docs/Gadgetbridge接入_实现方案.md §5.0 / §10.5
+MINIMAL_BOOTSTRAP: Tuple[int, ...] = (0, 1, 2, 3)
+MINIMAL_PROBE_IDX = 13
+
 #: 重放比对结论。真机状态会变（payload 是实时数据），所以不能要求逐字节相同。
 VERDICT_SAME = "SAME"      # 长度与信封文本都一致
 VERDICT_OK = "OK"          # 都非空、帧校验通过（数据本身不同）
@@ -968,6 +1021,72 @@ def judge_replay(item: ReplayItem, raw: bytes) -> Tuple[str, str]:
                                                          item.expect_text)
 
 
+def check_minimal_set(plan: Sequence[ReplayItem]) -> List[Tuple[bool, str, str]]:
+    """校验「最小 bootstrap 集」的结构：W0/W1/W2/W3 + W13。
+
+    这条断言的作用：以后若有人改动 capture_writes.json 或最小集常量，
+    立刻能在 `--replay --dry-run` 里发现（不需要真机）。
+
+    Returns:
+        [(是否通过, 检查名, 说明), ...]
+    """
+    out: List[Tuple[bool, str, str]] = []
+    by_idx = {it.idx: it for it in plan}
+    need = list(MINIMAL_BOOTSTRAP) + [MINIMAL_PROBE_IDX]
+    missing = [i for i in need if i not in by_idx]
+    out.append((not missing, "最小集条目齐全",
+                "W%s" % "/W".join("%02d" % i for i in need) if not missing
+                else "缺 W%s" % ",".join("%02d" % i for i in missing)))
+    if missing:
+        return out
+
+    # 逐条结构断言
+    expect = {
+        0: ("SYNC REQV", None, None),
+        1: ("SYNC ", None, None),
+        2: ("EXCD", 0x01, 42),
+        3: ("EXCD", 0x03, 42),
+        MINIMAL_PROBE_IDX: ("EXCD", 0x20, 1),
+    }
+    for idx in need:
+        it = by_idx[idx]
+        try:
+            raw = bytes.fromhex(it.sent_hex)
+        except ValueError:
+            out.append((False, "W%02d 最小集帧可解析" % idx, "hex 非法"))
+            continue
+        if raw[:4] != MAGIC:
+            out.append((False, "W%02d 最小集帧可解析" % idx, "缺 F0F0F0F1"))
+            continue
+        length = int.from_bytes(raw[4:8], "big")
+        text = raw[8:8 + length].split(b"\x00")[0].decode("latin-1")
+        frame = raw[8 + length:]
+        head, want_cmd, want_plen = expect[idx]
+        if not text.startswith(head):
+            out.append((False, "W%02d 最小集文本前缀" % idx,
+                        "期望以 %r 开头，实际 %r" % (head, text)))
+            continue
+        if want_cmd is None:
+            out.append((True, "W%02d 最小集结构" % idx, "文本命令 %d B" % len(raw)))
+            continue
+        parsed = None
+        try:
+            parsed = parse_frame(frame)
+        except ValueError as exc:
+            out.append((False, "W%02d 最小集结构" % idx, "帧解析失败：%s" % exc))
+            continue
+        ok = (parsed["cmdid"] == want_cmd and parsed["plen"] == want_plen
+              and parsed["ok"] and parsed["cur"] == 1 and parsed["total"] == 1)
+        out.append((ok, "W%02d 最小集结构" % idx,
+                    "cmd=%02X plen=%d chk=%s" % (parsed["cmdid"], parsed["plen"],
+                                                 "OK" if parsed["ok"] else "BAD")
+                    if ok else
+                    "期望 cmd=%02X plen=%d，实际 cmd=%02X plen=%d chk=%s"
+                    % (want_cmd, want_plen, parsed["cmdid"], parsed["plen"],
+                       "OK" if parsed["ok"] else "BAD")))
+    return out
+
+
 def check_replay_offline(capture_name: str = "capture_writes.json",
                          replay_name: str = REPLAY_FILE) -> int:
     """`--replay --dry-run`：不连设备，只做结构自检 + 打印重放计划。"""
@@ -1050,11 +1169,24 @@ def check_replay_offline(capture_name: str = "capture_writes.json",
             emit(judge_replay(empty_item, good)[0] == VERDICT_EXTRA,
                  "判定矩阵 EXTRA", "期望空读却有回包应判 EXTRA")
 
+    # 最小集断言：W0/W1/W2/W3 + W13（§5.0 / §10.5）
+    for ok, name, detail in check_minimal_set(plan):
+        emit(ok, name, detail)
+
+    # 绑定载荷构造器必须能整包复现抓包 W2/W3（§5.3）
+    by_idx = {it.idx: it for it in plan}
+    if 2 in by_idx and 3 in by_idx:
+        pay = build_bind_payload(00000000, "MyPhone   ", 0x0000000000000000)
+        emit(build_excd(0x01, pay, 1).hex() == by_idx[2].sent_hex,
+             "build_bind_payload 复现 W2", "%d B 载荷" % len(pay))
+        emit(build_excd(0x03, pay, 1).hex() == by_idx[3].sent_hex,
+             "build_bind_payload 复现 W3(login)")
+
     print()
     for line in lines:
         print(line)
     print("\n" + "-" * 78)
-    print("结构自检：%d 项（含 %d 条 judge_replay 自洽），%d 项 FAIL；"
+    print("结构自检：%d 项（含 %d 条 judge_replay 自洽 + 最小集断言），%d 项 FAIL；"
           "计划重放 %d 条（预计 %.1f s）"
           % (len(lines), judged, fails, len(plan), len(plan) * REPLAY_GAP))
     print("-" * 78)
