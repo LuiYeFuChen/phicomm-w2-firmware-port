@@ -8,11 +8,32 @@
 
 ---
 
+## ⚠ 0.-1 结论作废声明（2026-11-25，真机抓包定案）
+
+用 Android btsnoop 抓到官方 App 的完整会话后，**本文件以下旧结论作废**，实现请看
+`docs/Gadgetbridge接入_实现方案.md` 与 `tools/w2_client.py`（51 项逐字节比对全部 PASS）。
+
+| 旧结论（作废） | 真机事实（采信） | 证据 |
+|---|---|---|
+| 回包走 **notify**，连接后要先写 CCCD 订阅 0x2AA0 | **回包走 READ 轮询**。`write_gatt_char(0x2AA1, pkt, response=True)` 之后紧跟 `read_gatt_char(0x2AA0)` 取回包。官方 App **全程不写 CCCD** | `capture_writes.json` 24 条写入 + `capture_reads.json` 22 条 READ_RSP；无任何 CCCD 写入 |
+| 需要先发 `band_shaker` 做握手才能进业务层 | **不需要**。会话开头是 `SYNC REQV` → `VERN 3`，然后 `SYNC <ts> <tz> <ver> ANDROID` → `ACKY 3`，之后直接进 `EXCD` 业务帧 | W0/W1 抓包 |
+| 业务帧文本头是 `EXCD band_sender band_receiver 0 <len> ` | 实际是 **6 个字段**：`EXCD band_sender band_receiver 0 0 <len> `（多一个 `0`）；`<len>` = 后续帧的字节数 | W2 `"EXCD band_sender band_receiver 0 0 51 "` |
+| 帧长字段 `data[5] = 帧长 - 6` | **`data[5] = 帧长 - 7`**（帧长 = `data[5] + 7`） | W2: 51B 帧，`data[5]=0x2C=44` |
+| 设备响应也是裸 0xA0 帧 | 响应是**双层**：信封文本 `"EXCD <n>"`，`extra` 里先放 `"band_sender band_receiver 0 <len> "`，再放帧 | R03 `EXCD 41` + `band_sender band_receiver 0 10 ` + 10B 帧 |
+| 一条响应 = 一个信封 | 长响应会被拆成**多个信封首尾拼在同一个 read 结果里**（R16/R18：2 个信封 + 100B 帧） | `assemble_frame()` 实测通过 |
+| `DATA`/`SYNC` 是 5 字符命令字 | 命令标签是 **`EXCD`**（4 字符 + 1 分隔符），由固件 `0x0814852C` 注册；`SYNC` 只用于版本/对时两条纯文本命令 | 固件 §7.12 + W0/W1 |
+| "ios indication" 需要回应 | 纯运输层回执，**忽略**。而且因为不订阅 notify，Gadgetbridge 根本收不到它 | 抓包中无业务价值 |
+
+> 仍未变的部分：GATT 布局（0x18A0 / 0x2AA0 / 0x2AA1）、`F0F0F0F1` 信封、`LEN = strlen(text)+1 ≤ 60`、
+> `payload[LEN-1]` 必须为 `0x00`、累加和 `Σ[0..n-2] & 0xFF = frame[n-1]`、`_mmi_bt_recv_cb` 的四道闸门。
+
+---
+
 ## 0. 分层模型（三层，逐层封装）
 
 | 层 | 内容 | 承载 | 置信度 |
 |---|---|---|---|
-| L1 信封 | `F0 F0 F0 F1` + len(u32 BE) + ASCII 文本 + `0x00` | GATT 0x2AA1 写入 / 0x2AA0 notify | 【证】App libCommand.so 0x1170 反汇编 |
+| L1 信封 | `F0 F0 F0 F1` + len(u32 BE) + ASCII 文本 + `0x00` | GATT 0x2AA1 写入 / 0x2AA0 **READ 轮询**取回 | 【证】真机抓包（见 §0.-1） |
 | L2 业务帧 | `0xA0` 头 + 6 字节分包头 + subcmd + payload + 累加和 | 嵌在 L1 文本之后（见 §0.1 候选） | 【证】固件 `_mmi_bt_recv_cb` 0x080AC4C4 |
 | L3 载荷表 | 512 字节/条目的多条目表（op@+5、len@+0x408、count@+0x40c） | L2 payload 内部 | 【证】固件 bind/subcmd 分发 0x080ADA04 / 0x080ACD60 |
 
@@ -45,11 +66,11 @@
 |---|---|---|
 | Service | `0x18A0`（`000018A0-0000-1000-8000-00805F9B34FB`） | GATT 表 0x08249378 【证】 |
 | Write | `0x2AA1`，handle `0x0025`，WRITE | 0x08249350 【证】 |
-| Read/Notify | `0x2AA0`，handle `0x0022`，READ+NOTIFY（需写 CCCD） | 架构师文档 §1.1 【证】 |
+| Read | `0x2AA0`，handle `0x0022`，READ（**实测不用写 CCCD，靠 READ 轮询取回包**） | 抓包 `capture_reads.json` 【证】 |
 | `0x2AA2` | **dummy disconnect** 通道（业务无关，写它不会触发协议） | 0x080B9708 分支 / 0x08248926 【证·§7.6】 |
 | 加密 | **无**（RC4 是空实现；仅累加和校验） | libCommand.so 【证】 |
 
-Gadgetbridge 实现要点：连上后先写 CCCD 订阅 0x2AA0 notify，再向 0x2AA1 写包；
+Gadgetbridge 实现要点（**已按抓包更正**）：**不写 CCCD**，向 0x2AA1 写一条、立刻 READ 0x2AA0 取回包；
 设备会在**每次成功写入后**发固定哑包 `ios indication`（14 字节裸文本，0x0824880F【证】），
 **必须忽略**（它是运输层固定回执，与内容无关，不需要回复）——完整论证见 §7.3。
 
@@ -563,7 +584,7 @@ F0 F0 F0 F1 | 00 00 00 LEN | "<X> band_receiver 0 11 band_shaker" | 00
 
 | 候选 | 判定 | 证据 |
 |---|---|---|
-| 先写 CCCD 订阅 0x2AA0 | **必需（已完成）**，只影响设备→手机方向；实测已能收到 notify | 0x082486C8 `read characteristic cccd value = %d` |
+| 先写 CCCD 订阅 0x2AA0 | **不需要**（作废）—— 回包走 READ 轮询，官方 App 全程不写 CCCD | 抓包 `capture_writes.json` 无 CCCD 写入 |
 | 先发大写 `BAND_SHAKE_CMD` 文本 | **否** —— 它只是日志串（0x0823F67F），线上握手用的是小写 `band_shaker` 作为**数据段** | 0x080AC52E / 0x0823F6B2 |
 | 必须 write-without-response | **否** —— 0x081485A0 分派只看 `[ctx+36] & 2`，不看 write 类型 | 0x081485AE `lsls r3,r0,#30` |
 | 0x2AA2 需特殊头 | **否（且 0x2AA2 用不上）** —— 是 dummy disconnect 通道 | 0x080B9708 / 0x08248926 |

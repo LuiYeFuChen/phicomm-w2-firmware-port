@@ -1,0 +1,304 @@
+# Gadgetbridge 接入 W2 手表 · 实现方案
+
+> 撰写：工程师寇豆码，2026-11-25。
+> 依据：Android btsnoop 真机抓包 `btsnoop_w2.log`（已提取为 `capture_writes.json` 24 条写入、
+> `capture_reads.json` 22 条 READ_RSP）+ `_dumps/flash_4m.bin` 固件反汇编。
+> 参考实现：`tools/w2_client.py`（`python tools/w2_client.py --demo`，51 项逐字节比对全部 PASS）
+> 协议细节与固件证据：`docs/Gadgetbridge接入_W2协议规格.md`（**先读它的 §0.-1 作废声明**）。
+
+---
+
+## 1. 设备识别
+
+| 项 | 值 | 说明 |
+|---|---|---|
+| 广播名 | `W2-<MAC>`（另有模板 `PHICOMM_WATCH_XX`） | 固件字符串 `0x082412D6`（BLE_APP 簇） |
+| Service | `000018a0-0000-1000-8000-00805f9b34fb` | GATT 表 `0x08249378` |
+| 写特征 | `00002aa1-...`，handle `0x0025`，**WRITE（带响应）** | 手机→手表 |
+| 读特征 | `00002aa0-...`，handle `0x0022`，**READ** | 手表→手机，**靠轮询读，不订阅** |
+| 未用特征 | `00002aa2-...` | dummy-disconnect 通道，**业务不要碰**（固件 `0x080B9708`） |
+| 加密 | 无（只有一字节累加和） | — |
+| MTU | 实测 512 | 但单包 L1 文本 LEN ≤ 60、帧 ≤ 120 |
+
+**识别实现**：只看 `000018a0` 服务是否存在 + `2AA0/2AA1` 两个特征。**不要**用广播名匹配（
+`PHICOMM_WATCH_XX` 是模板，实际名字可能被 NVDM 覆盖）。
+
+---
+
+## 2. 连接与命令流程（最关键的一条）
+
+真机抓包证明：**通信是「写一条 + 读一条」的同步轮询，不是 notify 订阅。**
+
+```
+connect
+  ├─（不写 CCCD！）
+  ├─ write(0x2AA1, "SYNC REQV")     → read(0x2AA0) = "VERN 3" + "350"
+  ├─ write(0x2AA1, "SYNC <ts> ...") → read(0x2AA0) = "ACKY 3" + "350"
+  └─ 之后每条业务命令：write(0x2AA1, EXCD...) → read(0x2AA0) = "EXCD <n>" + 帧
+```
+
+**必须串行**：设备只有一块接收/发送缓冲（固件 `0x080B9644` 的 2048 字节环 + `0x081485A0` 的单通道状态机），
+并发写会导致后一条覆盖前一条、双方都读不到回包。实现上用一个单线程队列 + 每次「写→读」加锁。
+
+**超时与重试**：
+
+| 环节 | 建议值 | 依据 |
+|---|---|---|
+| 单次 write 超时 | 3 s | 观察值远小于此 |
+| 单次 read 超时 | 3 s | — |
+| 「写后立刻读」补偿延迟 | 首次 read 空则 `sleep(20ms)` 再读，最多 3 次 | 抓包中 R00/R17/R19 是 **0 字节空读**，官方 App 自己也会遇到，属于正常现象 |
+| 整条命令重试 | 2 次 | 设备对格式错误**静默丢弃且不回包**，所以重试只对链路抖动有效；连续失败 3 次应视为协议错误而不是网络问题 |
+
+> ⚠ 判断「失败」不能靠有没有回包，而要看**回包内容**。格式错的包设备**什么都不回**，
+> read 会返回与上一条相同的残留内容或空串。
+
+---
+
+## 3. 报文编码（两个函数搞定）
+
+### 3.1 L1 信封
+
+```
+F0 F0 F0 F1 | be32 LEN | <ASCII 文本> 0x00 | <extra...>
+LEN = len(文本) + 1，必须 ≤ 60，且 payload[LEN-1] 必须是 0x00
+extra 挂在 NUL 之后，不计入 LEN
+```
+
+### 3.2 业务帧（0xA0）
+
+```
+偏移 0  1    2      3..4        5        6      7          8..      末
+     A0  cur  total  tag(be16)  帧长-7   cmdid  payload_len payload  chksum
+chksum = (Σ frame[0 .. n-2]) & 0xFF      帧长 = frame[5] + 7
+```
+
+- `cur`/`total`：单包命令固定 `01 01`。
+- `tag`：**语义未定**（见 §6 坑 #6）。抓包实测取值 1/2/3/6；**bind 帧必须 tag=1**，其余照抓包表抄。
+- `cmdid`：见 §5。
+- `帧长-7`：注意是 **-7**，不是 -6（固件 `0x080AC598 ldrb sl,[data+5]; add sl,#6` 后再 +1 才是帧长）。
+
+### 3.3 业务报文 = 信封 + 帧
+
+```java
+// Java 等价实现（Gadgetbridge 里放 W2PacketBuilder）
+static byte[] buildExcd(int cmdid, byte[] payload, int tag) {
+    int frameLen = 8 + payload.length + 1;
+    byte[] f = new byte[frameLen];
+    f[0] = (byte) 0xA0;
+    f[1] = 0x01;                       // cur
+    f[2] = 0x01;                       // total
+    f[3] = (byte) (tag >> 8);
+    f[4] = (byte) tag;
+    f[5] = (byte) (frameLen - 7);
+    f[6] = (byte) cmdid;
+    f[7] = (byte) payload.length;
+    System.arraycopy(payload, 0, f, 8, payload.length);
+    int sum = 0;
+    for (int i = 0; i < frameLen - 1; i++) sum = (sum + (f[i] & 0xFF)) & 0xFF;
+    f[frameLen - 1] = (byte) sum;
+
+    String text = "EXCD band_sender band_receiver 0 0 " + frameLen + " ";
+    byte[] t = text.getBytes(StandardCharsets.US_ASCII);   // 注意 6 个字段，多一个 0
+    byte[] out = new byte[8 + t.length + 1 + frameLen];
+    out[0] = (byte) 0xF0; out[1] = (byte) 0xF0; out[2] = (byte) 0xF0; out[3] = (byte) 0xF1;
+    int len = t.length + 1;
+    out[4] = (byte) (len >>> 24); out[5] = (byte) (len >>> 16);
+    out[6] = (byte) (len >>> 8);  out[7] = (byte) len;
+    System.arraycopy(t, 0, out, 8, t.length);
+    out[8 + t.length] = 0x00;
+    System.arraycopy(f, 0, out, 8 + len, frameLen);
+    return out;
+}
+```
+
+---
+
+## 4. 回包解析（与请求**不对称**，容易踩坑）
+
+回包是**两层**：信封文本只有 `"EXCD <n>"`，路由头被挪到了 extra 开头。
+
+```
+F0 F0 F0 F1 | be32 LEN | "EXCD <n>" 0x00 | "band_sender band_receiver 0 <len> " | <帧...>
+```
+
+而 `VERN`/`ACKY` 类回包**没有帧**，extra 直接是版本串：
+
+```
+F0 F0 F0 F1 | 00000007 | "VERN 3" 0x00 | "350"
+F0 F0 F0 F1 | 00000007 | "ACKY 3" 0x00 | "350"
+```
+
+**长响应会拆成多个信封，首尾拼在同一个 read 结果里**（抓包 R16/R18 就是 2 个信封 + 100 字节帧）。
+解析算法：
+
+1. 扫出所有 `F0 F0 F0 F1` 的位置 → 逐段切信封；
+2. 每段的 `text = bytes[8 .. 8+LEN]`（去掉尾部 NUL），`extra = bytes[8+LEN ..]`；
+3. 对每个 extra，从第一个 `0xA0` 开始取，**拼接**成完整帧；
+4. 用 `帧长 = frame[5] + 7` 校验长度，用累加和校验完整性；不够就再 read 一次。
+
+参考实现见 `tools/w2_client.py` 的 `split_envelopes()` / `assemble_frame()` / `parse_response()`。
+
+---
+
+## 5. 命令表（抓包实证）
+
+### 5.1 会话开场（纯文本，无帧）
+
+| # | 发送 | 期望回包 | 置信 |
+|---|---|---|---|
+| W0 | `SYNC REQV` | `VERN 3` + `"350"`（固件版本串） | ✔ 真机 |
+| W1 | `SYNC <unix秒> <tz毫秒> <app版本> ANDROID` | `ACKY 3` + `"350"` | ✔ 真机 |
+
+> `tz` 抓包值是 `28800000`（= 8 小时 × 3600 × 1000，**毫秒偏移**，不是分钟）。
+
+### 5.2 业务帧（`EXCD` + 0xA0）
+
+| # | tag | cmdid | payload | 含义 | 回包 |
+|---|---|---|---|---|---|
+| W2 | 1 | `01` | 42B 绑定载荷（见 5.3） | 绑定 | `EXCD 41` cmd=01 plen=1 `00` |
+| W3 | 1 | `03` | 同上 42B | 登录/校验 | `EXCD 42` cmd=03 plen=2 `0003` |
+| W4 | 6 | `01` | `00` | 状态查询 | cmd=01 `00` |
+| W5 | 6 | `03` | `00` | 版本/信息查询 | cmd=03 |
+| W6 | 2 | `01` | `1a 0b 18 10 30 0d` | **BCD 对时**（26-11-24 16:48:13） | cmd=01 `1b` |
+| W7 | 2 | `04` | `00 46 00 a9 01 2e e6 a9 00 00` | 配置读/写 | cmd=04 |
+| W8 | 2 | `05` | `00 00 1f 40 16 00 06 00` | **目标设置**（`0x1F40`=8000 步） | cmd=05 `00` |
+| W9 | 2 | `08` | `01` | 开关类设置 | cmd=08 `00` |
+| W10 | 6 | `04` | `00` | 配置查询 | cmd=04 |
+| W11 | 6 | `06` | `00` | 步数查询 | cmd=06 plen=4 `6afc3660` |
+| W12 | 2 | `28` | `00` | 查询（`0x28`） | cmd=28 `00` |
+| W13/14/17 | 3 | `20` | `20`/`25`/`26` | **请求某类数据**，payload[0] = 数据类型 | cmd=21 数据块 |
+| W16/20 | 3 | `22` | `25`/`26` | 同上（另一种入口） | cmd=21 数据块 |
+| W15/18/19 | 3 | `fe` | `00` | **结束/清空标志** | cmd=fe |
+| W21/23 | 6 | `06`/`07` | `00` | 步数/其它查询 | cmd=06 / cmd=07 |
+| W22 | 2 | `31` | 40B（含 ASCII `EPO_GR_9.DAT`） | **EPO/AGPS 文件传输** | cmd=31 plen=8 |
+
+### 5.3 绑定/登录载荷（42 字节，抓包逐字节反解）
+
+```
+01 2a                            固定前缀
+34 33 36 33 30 30 39 39          uid 十进制 ASCII 9 位（示例 00000000）
+00 00 00 00                      保留
+7e ff 53 f6 6d 6e 5c 18          8 字节时间戳（大端；W2/W3 中为 0 时不生效）
+76 84                            固定
+00                               固定
+58 00 69 00 61 00 6f 00 6d 00 69 00 20 00 31 00 33 00 20   UTF-16LE 昵称 "小米 13 "
+```
+
+`tools/w2_client.py::build_bind_payload(uid, nick)` 会按此生成并补/截到 42 字节。
+
+### 5.4 数据同步（7 类，**部分待验**）
+
+固件侧的数据块统一走 **cmd 0x20/0x22 请求 → cmd 0x21 返回**，`payload[0]` 是数据类型，
+后面的字段顺序**尚未逐字段确认**。已确认的只有：
+
+| 类 | 请求 | 回包 payload[0] | 状态 |
+|---|---|---|---|
+| 类型 0x20 | `cmd 0x20` payload=`20` | `20` | ✔ 抓包有数据（22B） |
+| 类型 0x25 | `cmd 0x20` payload=`25` | `25` | ✔ 抓包有数据（39B） |
+| 类型 0x26 | `cmd 0x20` payload=`26` | `26` | ✔ 抓包有数据（91B，跨 2 个信封） |
+| 其余 4 类（步数/心率/睡眠/统计） | 待补 | — | ⬜ **未验证**：需要新增抓包，用 `tools/w2_client.py --addr ... --all` 遍历 `payload[0]` = `0x21..0x2f` 逐值探测，记录哪些值有非空回包 |
+
+> 结论：**这 7 类的帧格式目前只到「知道怎么请求、知道回包首字节是类型」这一步**，
+> 字段语义必须再抓一轮。不要凭空实现解析器，否则会解析出垃圾数据。
+
+---
+
+## 6. 已知坑清单（每条都是真机踩过的）
+
+| # | 坑 | 后果 | 对策 |
+|---|---|---|---|
+| 1 | **多写/少写 1 字节** | 设备**静默丢弃**，没有任何错误回包 | 用 `tools/w2_client.py --demo` 做逐字节回归；不要手抄 hex |
+| 2 | 用 notify 订阅等回包 | 永远等不到业务回包 | 改成 write + read 轮询；**不要写 CCCD** |
+| 3 | 以为回包也是裸帧 | 解析不出 | 回包是「信封文本 `EXCD <n>`」+「extra 里的路由头 + 帧」 |
+| 4 | 单信封假设 | 长响应（≥64B）解析失败 | 一个 read 里可能拼着多个 `F0F0F0F1` |
+| 5 | `LEN` 把二进制帧算进去 | 被 `0x08147FD8` 拒（末字节不是 0） | `LEN` 只算「文本 + NUL」 |
+| 6 | `tag`（帧[3..4]）随便填 | 部分命令不回包 | 照 §5.2 抄；bind 必须 1；语义【未定】，新增命令先抓包 |
+| 7 | 帧长字段当成 `帧长-6` | 帧长算错 1 字节 | `data[5] = 帧长 - 7` |
+| 8 | 文本里 `DATA`/`SYNC` 后不加空格 | `atoi` 从错的偏移取值 | 4 字符命令字后必须有 1 字节分隔符，且 `SYNC`/`EXCD` 后是 **空格** |
+| 9 | 并发写两条命令 | 后一条覆盖前一条 | 单线程串行队列 |
+| 10 | 把 `ios indication` 当业务回包 | 误判状态 | 忽略；且不订阅 notify 时根本收不到 |
+| 11 | 设备 0 字节回包当失败 | 误重试 | 抓包里官方 App 也会遇到 3 次空读，sleep 20ms 重读即可 |
+
+---
+
+## 7. Gadgetbridge 侧代码结构建议
+
+按 Gadgetbridge 的 `AbstractDeviceSupport` 惯例，三个类：
+
+```
+W2DeviceSupport extends AbstractDeviceSupport
+    ├─ connect()                     // 用 GB 的 BtLEQueue，但关掉自动 notify
+    ├─ onConnectionStateChange()     // 连上后跑 bootstrap 序列
+    └─ bootstrap()                   // SYNC REQV → SYNC time →（可选）bind/login
+
+W2CommandQueue                       // 单线程串行：写一条、读一条、取回包
+    ├─ submit(W2Command)             // 入队
+    ├─ runLoop()                     // write(2AA1, response=true) → sleep → read(2AA0) → 回调
+    └─ retry(int n)                  // 仅对链路层异常重试
+
+W2PacketBuilder / W2PacketParser     // 纯函数，见 §3.3 与 §4
+```
+
+**关键点 1 — 绕开 notify。** Gadgetbridge 的 `BtLEQueue` 默认在 `setNotify` 时写 CCCD。
+W2 不需要也不要写。做法：`TransactionBuilder` 只发 `writeCharacteristic` 和
+`readCharacteristic` 两种 transaction，**不发 `setNotify`**；数据回包在
+`onCharacteristicRead` 回调里拿到，而不是 `onCharacteristicChanged`。
+
+**关键点 2 — 读与写的配对。** `writeCharacteristic` 的 transaction 带
+`BleAction` 完成回调，在回调里立刻派发 `readCharacteristic(2AA0)`，读回调里再派发下一条
+write transaction。这样天然串行，不依赖线程锁。
+
+**关键点 3 — 空读。** `onCharacteristicRead` 拿到 `length()==0` 时不要报错，
+延迟 20 ms 再派发一次 read transaction，最多 3 次。
+
+**关键点 4 — 连接后的 minimal bootstrap。** 只要 `SYNC REQV` + `SYNC time` 两条成功，
+业务链路就已经通了（真机验证）。绑定/登录是**可选**的：不绑定也能收发命令，
+只是 App 端「已绑定」标记不置位（固件 `0x080ADA04` 的绑定态只影响 cmdID=1 的应答文本）。
+
+---
+
+## 8. 通知转发（XML over GATT）
+
+固件里有完整的 XML 解析器（`xml_main.c`，字符串 `0x08247E82` 起 `[Parse] node_*`、
+`0x08248275 NOTIFY_SRV`），通知走 **cmd cmdid=0x02**（见规格文档附录 A 的 subcmd 表）。
+构造骨架：
+
+```xml
+<?xml version="1.0" encoding="iso-8859-1"?>
+<notification>
+  <sender>微信</sender>
+  <title>张三</title>
+  <text>在吗</text>
+  <timestamp>1795510088</timestamp>
+  <category>msg</category>
+</notification>
+```
+
+发送方式：XML 字节整体作为 `buildExcd(0x02, xmlBytes, tag=2)` 的 payload，
+走同一条 `write → read` 流程。
+
+> 置信度：**中**。字段名取自固件 XML 实体表（`sender`/`title`/`text`/`timestamp`/`category`/
+> `action`/`action_name`/`deleteAll`，字符串 `0x08248275`~`0x082482DC`）；
+> 但**整体结构未经真机验证**，需要抓一条官方 App 的通知转发包来定形。⬜
+
+---
+
+## 9. 自测
+
+```
+$ python tools/w2_client.py --demo
+...
+结果：51 项检查，0 项 FAIL
+```
+
+覆盖内容：
+- **A**：24 条抓包写入 → 解析 → 重新编码 → 与原文 `hex` **逐字节比对**（24 项 PASS）
+- **B**：五条关键报文用 API 构造后比对（SYNC REQV / SYNC time / bind / cmd01 / cmd31）
+- **C**：22 条 READ_RSP 全部解析，校验累加和与帧长（含 2 条多信封长响应）
+- **D**：打印五条报文的完整 hex，可直接贴进 nRF Connect 手工验证
+
+真机验证：
+
+```
+$ python tools/w2_client.py --addr AA:BB:CC:DD:EE:FF --all
+```
