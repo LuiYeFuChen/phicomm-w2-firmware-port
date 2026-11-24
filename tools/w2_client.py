@@ -79,6 +79,12 @@ MAX_FRAME_LEN = 120        # 固件 0x080AC57C 的硬上限（_mmi_bt_recv_cb G2
 #: 抓包观察到的 tag 字段取值（语义未定，见 doc「已知坑」第 6 条）
 TAG_DEFAULT = 1
 
+#: 探测参数（--probe）；常量放这里是因为 W2Client.write_read_short 用它做默认值
+PROBE_TIMEOUT = 0.3        # 单次 read 超时（秒）
+PROBE_RETRY = 2            # 空读重试次数
+PROBE_GAP = 0.12           # 每组之间 sleep（秒），避免把设备打爆
+PROBE_ABORT_EMPTY = 5      # 连续空读超过这个数就判定设备异常并停止
+
 #: 已知响应帧的 cmdid → 语义（只收录抓包里能对上的）
 RESP_CMDS = {
     0x01: "状态/ACK（payload 1B，00=OK）",
@@ -418,6 +424,40 @@ class W2Client:
         self.last_raw = chunk
         return parse_response(chunk)
 
+    async def write_read_short(self, pkt: bytes, timeout: float = PROBE_TIMEOUT,
+                               retries: int = PROBE_RETRY) -> bytes:
+        """探测专用：写一条、按短超时读，空读重试。
+
+        与 `_write_read` 的区别：单次 read 用 `asyncio.wait_for` 卡死超时，
+        且**不做 4 次长循环**——探测要的是「有没有回包」，不是「收满一帧」。
+
+        Args:
+            pkt: 已编码的信封字节。
+            timeout: 单次 read 的超时秒数。
+            retries: 空读后的额外重试次数。
+
+        Returns:
+            累积到的原始字节（可能为空）。
+        """
+        if self._client is None:
+            raise RuntimeError("未连接：先 await connect()")
+        await self._client.write_gatt_char(CHAR_TX_UUID, pkt, response=True)
+        raw = b""
+        for attempt in range(retries + 1):
+            try:
+                chunk = bytes(await asyncio.wait_for(
+                    self._client.read_gatt_char(CHAR_RX_UUID), timeout=timeout))
+            except asyncio.TimeoutError:
+                chunk = b""
+            if chunk:
+                raw += chunk
+                break
+            if attempt < retries:
+                await asyncio.sleep(0.02)
+        self.last_raw = raw
+        return raw
+
+
     # -- 协议层 -----------------------------------------------------------
     async def sync_version(self) -> dict:
         """SYNC REQV -> 期望 "VERN 3" + 版本串。"""
@@ -483,6 +523,342 @@ def build_bind_payload(uid: int, nick: str = "小米 13", ts: int = 0) -> bytes:
     if len(body) < 42:
         body += b"\x00" * (42 - len(body))
     return bytes(body[:42])
+
+
+# ---------------------------------------------------------------------------
+# 数据探测（--probe）：遍历 cmd × 数据类型，找出哪些类型真的有数据
+# ---------------------------------------------------------------------------
+
+#: 探测只允许「读类」命令。白名单之外一律不发 —— 见下方 SAFETY_NOTES。
+PROBE_CMDS: Tuple[int, ...] = (0x20, 0x22)
+PROBE_TYPES: Tuple[int, ...] = tuple(range(0x01, 0x30))          # 0x01..0x2F，共 47 个
+
+#: 探测禁发清单（只用于文档/报告展示，代码里靠白名单而不是黑名单兜底）
+SAFETY_NOTES = {
+    0x01: "状态/绑定/登录，探测中只发 bind 前置那一条",
+    0x04: "配置读写，含 FOTA 相关字段",
+    0x27: "删除音乐（破坏性）",
+    0x29: "删除运动计划（破坏性）",
+    0xFE: "结束/清空标志（破坏性）",
+}
+
+#: 抓包实测的 cmdID → tag 对照（用于探测时选 tag，也用于报告里的对照表）
+TAG_BY_CMD = {
+    0x01: 1,    # bind 帧（W2/W3）；单字节查询用的是 6，见 TAG_ALT_CMD01
+    0x03: 1,    # W3 登录/校验
+    0x04: 2,    # W7
+    0x05: 2,    # W8
+    0x06: 6,    # W11 / W21
+    0x07: 6,    # W23
+    0x08: 2,    # W9
+    0x20: 3,    # W13/W14/W17 请求数据
+    0x22: 3,    # W16/W20 请求数据
+    0x21: 3,    # 数据块回包
+    0x28: 2,    # W12
+    0x31: 2,    # W22
+    0xFE: 3,    # W15/W18/W19
+}
+#: cmdID 0x01 在抓包里同时出现过 tag=1（bind，42B 载荷）和 tag=6（1B 查询）
+TAG_ALT_CMD01 = 6
+
+
+def tag_of(cmd: int) -> int:
+    """返回探测某 cmdid 时应使用的 tag（来自抓包实测表，查不到就用 1）。"""
+    return TAG_BY_CMD.get(cmd, TAG_DEFAULT)
+
+
+def build_probe_frame(cmd: int, dtype: int, tag: Optional[int] = None) -> bytes:
+    """构造一条探测帧：payload 只有一个字节（数据类型）。
+
+    Args:
+        cmd: 只允许 PROBE_CMDS 里的值，否则抛 ValueError（白名单保护）。
+        dtype: 数据类型字节。
+        tag: 不传则按 `tag_of(cmd)` 取。
+
+    Returns:
+        完整信封字节（可直接 write 到 0x2AA1）。
+
+    Raises:
+        ValueError: cmd 不在白名单内，或 dtype 越界。
+    """
+    if cmd not in PROBE_CMDS:
+        raise ValueError("探测白名单只允许 %s，拒绝发送 cmd=0x%02X"
+                         % (["0x%02X" % c for c in PROBE_CMDS], cmd))
+    if not 0 <= dtype <= 0xFF:
+        raise ValueError("dtype 必须是 0..255")
+    return build_excd(cmd, bytes([dtype]), tag=tag_of(cmd) if tag is None else tag)
+
+
+@dataclass
+class ProbeResult:
+    """一组探测的结果。"""
+    cmd: int
+    dtype: int
+    tag: int
+    sent_hex: str
+    raw_len: int = 0
+    envelopes: int = 0
+    texts: Tuple[str, ...] = ()
+    frame_len: int = 0
+    resp_cmd: int = -1
+    plen: int = -1
+    payload: bytes = b""
+    checksum_ok: bool = False
+    raw_hex: str = ""          # 原始 read 全文（多信封复现用）
+    error: str = ""
+
+    @property
+    def has_data(self) -> bool:
+        """有非空回包（要么带帧且 payload 非空，要么有 extra 文本）。"""
+        if self.error:
+            return False
+        if self.frame_len and len(self.payload) > 0:
+            return True
+        return bool(self.raw_len)
+
+    def row(self) -> str:
+        """markdown 表格一行。"""
+        if self.error:
+            return "| 0x%02X | 0x%02X | 0x%02X | ERR | - | - | - | %s |" % (
+                self.cmd, self.dtype, self.tag, self.error)
+        text = self.texts[0] if self.texts else ""
+        head = self.payload[:40].hex().upper()
+        if len(self.payload) > 40:
+            head += "…"
+        return "| 0x%02X | 0x%02X | 0x%02X | %s | %d | %d | %s | `%s` |" % (
+            self.cmd, self.dtype, self.tag, text or "-", self.frame_len,
+            self.plen, "✔" if self.checksum_ok else ("✘" if self.frame_len else "-"),
+            head or "-")
+
+
+async def run_probe(addr: str, out_path: str, uid: int = 0,
+                    verbose: bool = True) -> int:
+    """真机探测：cmd × dtype 遍历，把结果写成 markdown 报告。
+
+    Args:
+        addr: 手表 BLE 地址。
+        out_path: 报告输出路径。
+        uid: 绑定时用的用户 id（0 表示跳过 bind）。
+        verbose: 是否实时打印。
+
+    Returns:
+        进程退出码：0 = 跑完；1 = 中途因设备异常中止；2 = 连接失败。
+    """
+    import time as _time
+
+    results: List[ProbeResult] = []
+    started = _time.time()
+    aborted = ""
+    version = ""
+    cli = W2Client(addr, verbose=verbose)
+
+    try:
+        await cli.connect()
+    except Exception as exc:  # noqa: BLE001
+        print("连接失败：%s" % exc, file=sys.stderr)
+        return 2
+
+    try:
+        # ---- 前置：版本 + 对时 +（可选）绑定 ----
+        resp = await cli.sync_version()
+        version = " ".join(resp["texts"])
+        print("前置 sync_version -> %s" % (version or "<无回包>"))
+
+        resp = await cli.sync_time(int(_time.time()), 28800000)
+        print("前置 sync_time    -> %s" % (" ".join(resp["texts"]) or "<无回包>"))
+
+        if uid:
+            try:
+                resp = await cli.bind(uid)
+                print("前置 bind(uid=%d) -> %s" % (uid, " ".join(resp["texts"]) or "<无回包>"))
+            except Exception as exc:  # noqa: BLE001
+                print("⚠ bind 失败（%s），继续探测" % exc, file=sys.stderr)
+
+        # ---- 探测主体 ----
+        total = len(PROBE_CMDS) * len(PROBE_TYPES)
+        n = 0
+        empty_streak = 0
+        for cmd in PROBE_CMDS:
+            for dtype in PROBE_TYPES:
+                n += 1
+                pkt = build_probe_frame(cmd, dtype)
+                tag = tag_of(cmd)
+                res = ProbeResult(cmd=cmd, dtype=dtype, tag=tag, sent_hex=pkt.hex())
+                try:
+                    raw = await cli.write_read_short(
+                        pkt, timeout=PROBE_TIMEOUT, retries=PROBE_RETRY)
+                    res.raw_len = len(raw)
+                    res.raw_hex = raw.hex().upper()
+                    info = parse_response(raw)
+                    res.envelopes = len(info["envelopes"])
+                    res.texts = tuple(info["texts"])
+                    if info["parsed"]:
+                        p = info["parsed"]
+                        res.frame_len = p["frame_len"]
+                        res.resp_cmd = p["cmdid"]
+                        res.plen = p["plen"]
+                        res.payload = p["payload"]
+                        res.checksum_ok = p["ok"]
+                except Exception as exc:  # noqa: BLE001
+                    res.error = type(exc).__name__
+
+                results.append(res)
+                if verbose:
+                    print("[%3d/%d] %s" % (n, total, res.row()))
+
+                if res.error or (res.raw_len == 0 and not res.envelopes):
+                    empty_streak += 1
+                    if empty_streak > PROBE_ABORT_EMPTY:
+                        aborted = ("连续 %d 组无任何回包（cmd=0x%02X type=0x%02X），"
+                                   "判定设备异常，已停止探测"
+                                   % (empty_streak, cmd, dtype))
+                        print("\n!! " + aborted, file=sys.stderr)
+                        break
+                else:
+                    empty_streak = 0
+                await asyncio.sleep(PROBE_GAP)
+            if aborted:
+                break
+    finally:
+        try:
+            await cli.disconnect()
+        except Exception:  # noqa: BLE001
+            pass
+
+    elapsed = _time.time() - started
+    report = render_probe_report(addr, version, results, elapsed, aborted,
+                                 len(PROBE_CMDS) * len(PROBE_TYPES))
+    with open(out_path, "w", encoding="utf-8") as fh:
+        fh.write(report)
+    print("\n" + "=" * 78)
+    print("探测完成：%d/%d 组，耗时 %.1fs，有数据 %d 组"
+          % (len(results), len(PROBE_CMDS) * len(PROBE_TYPES), elapsed,
+             sum(1 for r in results if r.has_data)))
+    print("报告已写入 %s" % out_path)
+    print("=" * 78)
+    return 1 if aborted else 0
+
+
+def render_probe_report(addr: str, version: str, results: Sequence[ProbeResult],
+                        elapsed: float, aborted: str, planned: int) -> str:
+    """把探测结果渲染成 markdown。
+
+    多信封长响应的处理：表格里只放前 40 字节 + `frame_len`/`envelopes` 两列，
+    完整 hex 统一放到文末「附录 A：完整回包」，这样表格不会被打散也不丢数据。
+    """
+    import time as _time
+
+    hits = [r for r in results if r.has_data]
+    lines: List[str] = []
+    lines.append("# W2 数据探测报告")
+    lines.append("")
+    lines.append("| 项 | 值 |")
+    lines.append("|---|---|")
+    lines.append("| 设备 | `%s` |" % addr)
+    lines.append("| 时间 | %s |" % _time.strftime("%Y-%m-%d %H:%M:%S"))
+    lines.append("| 固件版本 | `%s` |" % (version or "<未取到>"))
+    lines.append("| 计划探测 | %d 组（cmd × type） |" % planned)
+    lines.append("| 实际完成 | %d 组 |" % len(results))
+    lines.append("| 耗时 | %.1f s |" % elapsed)
+    lines.append("| 有非空回包 | **%d 组** |" % len(hits))
+    if aborted:
+        lines.append("| 中止原因 | ⚠ %s |" % aborted)
+    lines.append("")
+    lines.append("> 探测只发「读类」命令 `cmd 0x20 / 0x22`（payload 单字节 = 数据类型），")
+    lines.append("> 删除/解绑/写配置/FOTA 一律不在白名单内（`build_probe_frame` 会直接抛异常）。")
+    lines.append("")
+
+    lines.append("## 1. 可用数据类型（有非空回包）")
+    lines.append("")
+    if hits:
+        lines.append("| cmd | type | 回包 cmd | 帧长 | payload_len | payload 前 40B |")
+        lines.append("|---|---|---|---|---|---|")
+        for r in hits:
+            lines.append("| 0x%02X | 0x%02X | 0x%02X | %d | %d | `%s` |"
+                         % (r.cmd, r.dtype, r.resp_cmd, r.frame_len, r.plen,
+                            r.payload[:40].hex().upper()))
+    else:
+        lines.append("（无）")
+    lines.append("")
+
+    lines.append("## 2. 全量结果")
+    lines.append("")
+    lines.append("| cmd | type | tag | 回包文本 | 帧长 | plen | chk | payload 前 40B |")
+    lines.append("|---|---|---|---|---|---|---|---|")
+    for r in results:
+        lines.append(r.row())
+    lines.append("")
+
+    lines.append("## 3. `cmdID → tag` 对照表")
+    lines.append("")
+    lines.append("| cmdID | 抓包实测 tag | 探测时用的 tag | 来源 |")
+    lines.append("|---|---|---|---|")
+    for cmd in sorted(TAG_BY_CMD):
+        src = "capture_writes.json"
+        if cmd in PROBE_CMDS:
+            src = "capture + 本次探测"
+        lines.append("| 0x%02X | %d | %d | %s |"
+                     % (cmd, TAG_BY_CMD[cmd], tag_of(cmd), src))
+    lines.append("")
+    lines.append("> `cmd 0x01` 在抓包里出现过两个 tag：**1**（bind，42B 载荷）与 **6**（1B 查询）。")
+    lines.append("> 姑且认为 tag 与「载荷形态」相关而非与 cmd 相关 —— 待更多样本归纳。")
+    lines.append("")
+
+    long_hits = [r for r in results
+                 if r.envelopes > 1 or r.frame_len > 60 or r.raw_len > 96]
+    lines.append("## 附录 A：完整回包（多信封 / 长响应）")
+    lines.append("")
+    if long_hits:
+        lines.append("共 %d 组回包超过 1 个信封或超过 60 字节。" % len(long_hits))
+        lines.append("")
+        for r in long_hits:
+            lines.append("### cmd=0x%02X type=0x%02X" % (r.cmd, r.dtype))
+            lines.append("")
+            lines.append("- 原始 read 长度：%d B，信封数：%d" % (r.raw_len, r.envelopes))
+            lines.append("- 帧长：%d B，payload_len：%d，校验：%s"
+                         % (r.frame_len, r.plen, "OK" if r.checksum_ok else "FAIL"))
+            lines.append("")
+            lines.append("```")
+            lines.append("发送: " + r.sent_hex.upper())
+            lines.append("原始 read (%d B, %d 信封):" % (r.raw_len, r.envelopes))
+            for off in range(0, len(r.raw_hex), 64):
+                lines.append("  " + r.raw_hex[off:off + 64])
+            lines.append("帧 payload (%d B):" % len(r.payload))
+            for off in range(0, len(r.payload.hex().upper()), 64):
+                lines.append("  " + r.payload.hex().upper()[off:off + 64])
+            lines.append("```")
+            lines.append("")
+    else:
+        lines.append("（本次没有多信封回包）")
+        lines.append("")
+    return "\n".join(lines) + "\n"
+
+
+def dry_run_probe(uid: int = 0, verbose: bool = True) -> int:
+    """只打印将要发送的 94 组帧，不连设备。"""
+    print("=" * 78)
+    print("--probe --dry-run：只打印将要发送的帧，不连接设备")
+    print("=" * 78)
+    if uid:
+        print("前置 bind(uid=%d):" % uid)
+        print("  " + build_excd(0x01, build_bind_payload(uid), tag=1).hex().upper())
+    print()
+    n = 0
+    for cmd in PROBE_CMDS:
+        print("--- cmd=0x%02X (tag=%d) ---" % (cmd, tag_of(cmd)))
+        for dtype in PROBE_TYPES:
+            n += 1
+            pkt = build_probe_frame(cmd, dtype)
+            if verbose:
+                print("[%3d] type=0x%02X  %s" % (n, dtype, pkt.hex().upper()))
+    print()
+    print("合计 %d 组（%d 个 cmd × %d 个 type），单帧长度 %d B"
+          % (n, len(PROBE_CMDS), len(PROBE_TYPES), len(build_probe_frame(PROBE_CMDS[0], 1))))
+    est_lo = n * (PROBE_GAP + 0.12)
+    est_hi = n * (PROBE_GAP + PROBE_TIMEOUT * (PROBE_RETRY + 1))
+    print("真机预计耗时：%.0f s ~ %.0f s（每组 gap %.0fms + 读写）"
+          % (est_lo, est_hi, PROBE_GAP * 1000))
+    return 0
 
 
 # ---------------------------------------------------------------------------
@@ -598,11 +974,56 @@ def run_demo() -> int:
 
     for line in lines:
         print(line)
+
+    # E 组不计入 A~C 的 51 项，单独一行（避免和既有基线混淆）
+    ok_e, msg_e = _selfcheck_report()
+    print("[%s] E  离线报告渲染自检（含多信封长响应）           %s"
+          % ("PASS" if ok_e else "FAIL", msg_e))
+    if not ok_e:
+        fails += 1
+
     print("\n" + "-" * 78)
     total = len(lines)
     print("结果：%d 项检查，%d 项 FAIL" % (total, fails))
     print("-" * 78)
     return 0 if fails == 0 else 1
+
+
+def _selfcheck_report() -> Tuple[bool, str]:
+    """离线验证探测报告渲染：不改设备、不需要 bleak。
+
+    覆盖三件事：正常行、错误行、以及**多信封长响应**落到附录 A。
+    """
+    long_payload = bytes(range(91))
+    raw = build_envelope("EXCD 132", b"band_sender band_receiver 0 100 "
+                         + build_frame(0x21, long_payload, tag=3))
+    info = parse_response(raw)
+    parsed = info["parsed"] or {}
+    results = [
+        ProbeResult(cmd=0x20, dtype=0x20, tag=3, sent_hex="aabb",
+                    raw_len=len(raw), envelopes=len(info["envelopes"]),
+                    texts=tuple(info["texts"]), frame_len=parsed.get("frame_len", 0),
+                    resp_cmd=parsed.get("cmdid", -1), plen=parsed.get("plen", -1),
+                    payload=parsed.get("payload", b""),
+                    checksum_ok=parsed.get("ok", False),
+                    raw_hex=raw.hex().upper()),
+        ProbeResult(cmd=0x20, dtype=0x01, tag=3, sent_hex="ccdd"),          # 空回包
+        ProbeResult(cmd=0x22, dtype=0x02, tag=3, sent_hex="eeff",
+                    error="TimeoutError"),                                   # 异常行
+    ]
+    try:
+        report = render_probe_report("AA:BB:CC:DD:EE:FF", "VERN 3 350", results,
+                                     12.3, "", 94)
+    except Exception as exc:  # noqa: BLE001
+        return False, "渲染抛异常：%s" % exc
+    need = ["# W2 数据探测报告", "可用数据类型", "## 2. 全量结果",
+            "附录 A：完整回包", "tag` 对照表", "0x20", "TimeoutError",
+            "原始 read (%d B" % len(raw),
+            long_payload.hex().upper()[:64]]
+    missing = [k for k in need if k not in report]
+    if missing:
+        return False, "报告缺字段：%s" % missing
+    return True, "3 行（正常/空/异常）+ 多信封附录 OK，%d 字节" % len(report)
 
 
 # ---------------------------------------------------------------------------
@@ -639,23 +1060,50 @@ async def run_live(addr: str, do_all: bool) -> int:
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    parser = argparse.ArgumentParser(description="W2 手表 BLE 客户端（抓包回环 + 真机）")
+    parser = argparse.ArgumentParser(description="W2 手表 BLE 客户端（抓包回环 + 真机 + 数据探测）")
     parser.add_argument("--demo", action="store_true", help="只做构造与抓包逐字节比对")
     parser.add_argument("--addr", help="手表 BLE 地址，例如 AA:BB:CC:DD:EE:FF")
     parser.add_argument("--all", action="store_true", help="真机模式下多跑几条业务帧")
+    parser.add_argument("--probe", action="store_true",
+                        help="数据探测：遍历 cmd 0x20/0x22 × type 0x01..0x2F，输出 probe_report.md")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="配合 --probe：只打印将要发送的帧，不连设备")
+    parser.add_argument("--probe-dry-run", action="store_true",
+                        help="等价于 --probe --dry-run")
+    parser.add_argument("--uid", type=int, default=0,
+                        help="探测前置 bind 用的用户 id（0 = 跳过 bind）")
+    parser.add_argument("--report", default="probe_report.md",
+                        help="探测报告输出路径（默认 probe_report.md）")
     args = parser.parse_args(argv)
 
-    if args.demo or not args.addr:
-        if not args.demo:
-            print("未指定 --addr，自动进入 --demo 模式\n")
+    probe = args.probe or args.probe_dry_run or args.dry_run
+    dry = args.dry_run or args.probe_dry_run
+
+    # 1) 探测 + 干跑：不连设备
+    if probe and dry:
+        return dry_run_probe(uid=args.uid)
+
+    # 2) 纯 --demo
+    if args.demo and not probe:
         return run_demo()
+
+    # 3) 没有地址：演示模式
+    if not args.addr:
+        print("未指定 --addr，自动进入 --demo 模式")
+        print("（数据探测用法：--addr <MAC> --probe --uid <id>）\n")
+        return run_demo()
+
     try:
+        if probe:
+            return asyncio.run(run_probe(args.addr, args.report, uid=args.uid))
         return asyncio.run(run_live(args.addr, args.all))
     except ImportError:
         print("缺少 bleak：pip install bleak", file=sys.stderr)
         return 2
     except Exception as exc:  # noqa: BLE001 - 真机环境异常一律打印后回退到 demo
         print("真机连接失败：%s" % exc, file=sys.stderr)
+        if probe:
+            return 2
         print("回退到 --demo 模式\n", file=sys.stderr)
         return run_demo()
 

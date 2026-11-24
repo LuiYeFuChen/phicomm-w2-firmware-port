@@ -302,3 +302,41 @@ $ python tools/w2_client.py --demo
 ```
 $ python tools/w2_client.py --addr AA:BB:CC:DD:EE:FF --all
 ```
+
+### 9.1 数据探测（`--probe`，用于补全 §5.4 的 7 类数据）
+
+```
+# 先看要发什么（不连设备）
+python tools/w2_client.py --probe --dry-run          # 94 组帧的 hex
+python tools/w2_client.py --probe-dry-run            # 等价写法
+
+# 真机探测
+python tools/w2_client.py --addr AA:BB:CC:DD:EE:FF --probe --uid 00000000
+```
+
+流程：`sync_version` → `sync_time` →（可选）`bind` → `cmd ∈ {0x20,0x22}` × `type ∈ 0x01..0x2F` 共 **94 组**，
+每组 `payload = [type]`、`tag = 3`（抓包实测值），组间 `sleep 120 ms`，单次 read 超时 300 ms、空读重试 2 次。
+
+**安全设计（三重）**：
+
+1. **白名单而非黑名单**：`build_probe_frame()` 只接受 `PROBE_CMDS = (0x20, 0x22)`，
+   传 `0x01 / 0x04 / 0x27 / 0x29 / 0xFE` 等一律抛 `ValueError`，物理上发不出去。
+2. **熔断**：连续 **>5 组**完全无回包即判定设备异常，停止探测并在报告里写 `中止原因`。
+3. **节流**：组间 120 ms，避免打爆设备的单通道状态机（固件 `0x081485A0` 是串行状态机）。
+
+**耗时**：`94 × (120 ms + 读写)`，实测估算 **23 s ~ 96 s**（全空回包走超时是上界）。
+前置 bootstrap 约 2 s。
+
+**报告 `probe_report.md`** 四段：
+
+| 段 | 内容 |
+|---|---|
+| 表头 | 设备 / 时间 / 固件版本（VERN）/ 计划组数 / 实际完成 / 耗时 / 有数据组数 / 中止原因 |
+| §1 | **可用数据类型**（只有有非空回包的），含 `回包 cmd`/`帧长`/`payload_len`/`payload 前 40B` |
+| §2 | 全量结果表（每组一行，含 `tag`、校验是否通过、错误类型） |
+| §3 | `cmdID → tag` 对照表（抓包实测 + 本次探测），供归纳 `tag` 语义 |
+| 附录 A | **多信封 / 长响应**：逐组给出「发送 hex」「原始 read 全文（按 64 字符折行）」「帧 payload」，保证可离线复现 |
+
+> 多信封长响应**不会挤压表格**：§2 里只显示 `frame_len`/`envelopes` 和前 40 字节，
+> 完整 hex 全部下放到附录 A，并按 64 字符折行，方便直接对比。
+> 判定「长响应」的阈值：`envelopes > 1` 或 `frame_len > 60` 或 `raw_len > 96`。
