@@ -1,3 +1,5 @@
+# ⚠️ 已归档（过时）：v22 迭代期旧脚本，含本机绝对路径。现行刷机用 tools/w2_reflash.py。
+
 import time, subprocess, os, sys
 from serial.tools import list_ports
 WIN = r'C:/Users/Clevo/WorkBuddy/2026-11-02-14-00-13/_tools/IoT_Flash_Tool/win'

@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# ⚠️ 已归档（过时）：v22 迭代期旧脚本，含本机绝对路径。现行刷机用 tools/w2_reflash.py。
+
 # -*- coding: utf-8 -*-
 """v22 刷写守护 v3 —— 用 --UART 指定端口模式（对齐 brom_dump.py 的串口握手）。
 

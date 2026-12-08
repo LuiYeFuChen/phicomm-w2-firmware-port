@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# ⚠️ 已归档（过时）：v22 迭代期旧脚本，含本机绝对路径。现行刷机用 tools/w2_reflash.py。
+
 # -*- coding: utf-8 -*-
 """v22 刷写守护 v2 —— 严格复刻上次刷原厂成功的时序。
 
