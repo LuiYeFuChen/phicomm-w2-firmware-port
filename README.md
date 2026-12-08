@@ -147,4 +147,4 @@ oem/cmh1000/     sensor hub 固件镜像（从本机官方固件提取）
 - `third_party/linkit_sdk`：联发科专有代码，不由本仓库分发。
 
 原厂固件、商标及相关权利归斐讯（PHICOMM）与联发科（MediaTek）各自所有；
-本工程与其无任何隶属或授权关系。
+本工程与其无任何隶属或授权关系。英文许可范围声明见 [`NOTICE.md`](NOTICE.md)。
