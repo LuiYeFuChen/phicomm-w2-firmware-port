@@ -11,6 +11,7 @@
 #include "hal/drivers/w2_lcd.h"
 #include "hal/drivers/w2_hub.h"
 #include "hal/drivers/w2_charger.h"
+#include "hal/drivers/w2_touch_it7258.h"
 #include "apps/watchface/w2_watchface.h"
 #include "apps/diag/w2_key_probe.h"
 #include "apps/input/w2_button.h"
@@ -87,6 +88,9 @@ static lv_disp_draw_buf_t g_draw_buf;
  *      所以这里用整屏缓冲 + full_refresh，永远只发整屏一次。 */
 static lv_color_t g_buf[W2_SCREEN_W * W2_SCREEN_H]
     __attribute__((section(".noncached_zidata"), aligned(32)));
+
+/* 触摸：主循环 polling 的缓存点，LVGL read_cb 从这里取（不在回调里做 I2C）。 */
+static w2_touch_point_t s_touch_pt;
 
 /* LVGL 真正调用 flush 的次数。0 = LVGL 从来没刷新过（时基死了 / 屏幕没被
  * 标脏），非 0 = LVGL 在刷新，问题在图层送显那一层。 */
@@ -327,6 +331,19 @@ static void w2_lowbatt_gate(void)
     w2_lowbatt_charge_loop();              /* 不返回 */
 }
 #endif /* W2_LOWBATT_GUARD && !W2_SIM */
+
+/* LVGL 触摸 read_cb（LVGL 8.x）：只读主循环刷新好的缓存点。
+ * 坐标来自裸机 IT7258 polling 驱动，不需要 EINT/FreeRTOS。 */
+static void w2_touch_indev_read(lv_indev_drv_t *drv, lv_indev_data_t *data)
+{
+    w2_touch_point_t pt;
+    bool pressed = w2_touch_read(&pt);
+
+    (void)drv;
+    data->state = pressed ? LV_INDEV_STATE_PRESSED : LV_INDEV_STATE_RELEASED;
+    data->point.x = pt.x;
+    data->point.y = pt.y;
+}
 
 static void lvgl_flush_cb(lv_disp_drv_t *drv, const lv_area_t *area, lv_color_t *color_p)
 {
@@ -1143,13 +1160,12 @@ void w2_app_main(void)
     w2_dbg_init();
     w2_dbg_mark(W2_ST_DBG_INIT);
 
-#if defined(W2_LOWBATT_GUARD) && !defined(W2_SIM)
-    /* 低电静置充电门（W2_LOWBATT_GUARD，见文件上部大注释）：此刻时钟/
-     * cache/WDT/日志已就绪，比一切重负载（DVFS 升频、背光、PMU LDO 组、
-     * 传感器轨）都早。低于 3500mV 进静置充电循环不返回；电量足够则
-     * 直接返回，后续启动流程一字节未动。 */
-    w2_lowbatt_gate();
-#endif
+    /* 【低电静置充电门 W2_LOWBATT_GUARD】调用位置已于 2026-12-14 修正：
+     * 必须放在 pmu_init() 之后（见下方 W2_OFFICIAL_BOOT 块内），因为门控
+     * 内部要调 hal_charger_meter_init()+AUXADC，PMU LDO 未就绪时会 HardFault。
+     * 12-11 曾把门控错放在此处（mark1 之后、pmu_init 之前）导致 app 一进
+     * main 就崩、被长期误判为"bootloader 拒绝跳转"；移到 pmu_init 后正式版
+     * 真机跑通。此处不得再放门控调用，否则旧 Bug 立即复现。 */
 
 #ifdef W2_OFFICIAL_BOOT
     /* ==== 官方开机流程补齐（结构性对齐，不是单点猜测）====
@@ -1181,6 +1197,14 @@ void w2_app_main(void)
      *     （ISINK 分支），两个都不是这块屏用的那个。
      */
     pmu_init();
+
+#if defined(W2_LOWBATT_GUARD) && !defined(W2_SIM)
+    /* 低电静置充电门：此处 pmu_init() 已配置 10 路 LDO、PMU 就绪，
+     * hal_charger_meter_init()+AUXADC 可安全调用（12-11 真机验证的位置）。
+     * 低于 3500mV 进静置充电循环不返回；电量足够直接返回，正常开机。 */
+    w2_lowbatt_gate();
+#endif
+
     /* 官方 SystemClock_Config() = hal_clock_init() + pmu_init() + DVFS 升频。
      * 缺 hal_dvfs_init/target_cpu_frequency 时 CPU 停在上电默认频率，
      * DSI PLL 的参考时钟/分频基于 SystemCoreClock，主频不对 → DSI 波形频率
@@ -1236,7 +1260,9 @@ void w2_app_main(void)
      * 电流档 8（364mA）+ CV 4.35V + 输入过压 7V + 软件使能；插着充电器
      * 立即配置，未插则等 service_1hz() 检测到插入再配（docs/官方充电
      * 配置逆向.md）。周期喂看门狗在主循环 1Hz 分支。 */
+    w2_dbg_mark(W2_ST_CHARGER_INIT);
     w2_charger_init();
+    w2_dbg_mark(W2_ST_CHARGER_READY);
 #endif
     w2_display_init();   w2_dbg_mark(W2_ST_DISPLAY);
 
@@ -1260,7 +1286,12 @@ void w2_app_main(void)
     /* 背光开起来：走 PMU ISINK 通道 0（实测唯一有效的通路）。
      * 亮度先给 60%，翻拍和肉眼看都够；要调就改这个数。
      * （长按调亮度那条实验通路已经删掉，见 on_power_key） */
+#ifdef W2_LOW_CURRENT_BOOT
+    /* 低电流启动实验：背光保持熄灭，避开电池弱电时的开机浪涌。 */
+    w2_display_set_brightness(0);
+#else
     w2_display_set_brightness(60);
+#endif
 
     /* 开机第一帧。
      *
@@ -1375,6 +1406,26 @@ void w2_app_main(void)
     lv_disp_drv_register(&disp_drv);
     w2_dbg_mark(W2_ST_DISP_DRV);
 
+    /* 3b. 触摸输入设备（IT7258 裸机 polling）
+     * Sensor LDO（GPIO22）已在 §2 由 w2_sensor_power(1) 打开。
+     * read_cb 只读主循环刷新好的缓存点，不在回调里做 I2C，
+     * 避免 LVGL 定时器上下文被 I2C 阻塞。
+     *
+     * ⚠ 2026-11-25 真机排查：首次带触摸的固件刷入后设备反复回 BROM
+     *   （+1 回显、17s 周期重启），疑触摸 I2C 探测在开机期卡死触发 WDT。
+     *   加 W2_TOUCH_ENABLE 宏门控，默认**关闭**以隔离问题；
+     *   确认基线能正常进应用后，用 -DW2_TOUCH_ENABLE=1 单独复现。 */
+#ifdef W2_TOUCH_ENABLE
+    w2_touch_init();
+    {
+        static lv_indev_drv_t indev_drv;
+        lv_indev_drv_init(&indev_drv);
+        indev_drv.type = LV_INDEV_TYPE_POINTER;
+        indev_drv.read_cb = w2_touch_indev_read;
+        lv_indev_drv_register(&indev_drv);
+    }
+#endif
+
     /* 4. 界面 */
     W2_PROBE(0xFFE0u);                    /* 黄：LVGL 起来了；之后交给 LVGL 画 */
 #ifdef W2_KEY_PROBE
@@ -1464,6 +1515,18 @@ void w2_app_main(void)
 #endif
 
         uint32_t now = w2_hal_millis();
+
+        /* 触摸 polling：约 20ms 一次（50Hz），主循环里做同步 I2C。
+         * 与 §3b 的 W2_TOUCH_ENABLE 门控一致，默认关闭以隔离开机崩溃问题。 */
+#if !defined(W2_SIM) && defined(W2_TOUCH_ENABLE)
+        {
+            static uint32_t s_touch_poll_ms = 0u;
+            if ((uint32_t)(now - s_touch_poll_ms) >= 20u) {
+                s_touch_poll_ms = now;
+                w2_touch_it7258_poll(&s_touch_pt);
+            }
+        }
+#endif
 
 #ifdef W2_SLEEP_ENABLE
         /* 无操作超时 -> 熄屏（停 LVGL 定时器，面板靠自身刷新保持画面） */
@@ -1634,6 +1697,17 @@ void w2_app_main(void)
              * 芯片未应答时恒 0，运动表盘显示 0 也属正常态）。 */
             w2_bmi160_poll();
             st.steps = w2_bmi160_get_steps();
+
+#ifdef W2_HUB_T3_ENABLE
+            /* T3：hub 邮箱数据链路轮询（1Hz，非阻塞——只读一次邮箱寄存器，
+             * 无包立即返回）。收到事件只更新 w2_hub_t3_stat() 快照与原始包，
+             * 不改 st.steps（hub 步数字段语义未确认，真机抓包对齐后再接）。
+             * 前置：HUBDL 已下发固件且 hub 在跑；否则读回噪声，统计里记为
+             * pkt_bad_hdr，无副作用。CDC HUBT3 命令看计数/原始包。 */
+            if (w2_hub_init_rc() == 0) {
+                w2_hub_poll();
+            }
+#endif
 #endif
 
             /* 电量：每 10 秒采一次（原来每秒一次）。

@@ -525,21 +525,21 @@ class W2Client:
             print(msg)
 
 
-def build_bind_payload(uid: int, nick: str = "MyPhone   ", ts: int = 0) -> bytes:
+def build_bind_payload(uid: int, nick: str = "Xiaomi 13 ", ts: int = 0) -> bytes:
     """构造 bind/login 的 **42 字节**载荷（布局对着抓包 W2/W3 逐字节反解）。
 
     精确布局（括号内是抓包实测值）::
 
-        偏移 0..7    uid 十进制 ASCII，8 字节（"00000000"）
+        偏移 0..7    uid 十进制 ASCII，8 字节（"43630099"）
         偏移 8..11   00 00 00 00         保留
-        偏移 12..19  8 字节时间戳，大端（0000000000000000）
+        偏移 12..19  8 字节时间戳，大端（7eff53f66d6e5c18）
         偏移 20..21  76 84               固定
-        偏移 22..41  昵称，**UTF-16BE**，20 字节 = 10 个字符（"MyPhone   "）
+        偏移 22..41  昵称，**UTF-16BE**，20 字节 = 10 个字符（"Xiaomi 13 "）
 
     Args:
         uid: 用户 id，1..8 位十进制；不足 8 位左补 0（补零行为【未】真机验证）。
-        nick: 昵称，UTF-16BE 后补/截到 20 字节。抓包里是 "MyPhone   "（注意尾部空格）。
-        ts: 8 字节大端时间戳；抓包 W2/W3 用的是 0x0000000000000000。
+        nick: 昵称，UTF-16BE 后补/截到 20 字节。抓包里是 "Xiaomi 13 "（注意尾部空格）。
+        ts: 8 字节大端时间戳；抓包 W2/W3 用的是 0x7eff53f66d6e5c18。
 
     Returns:
         42 字节载荷。
@@ -669,6 +669,138 @@ class ProbeResult:
             self.cmd, self.dtype, self.tag, text or "-", self.frame_len,
             self.plen, "✔" if self.checksum_ok else ("✘" if self.frame_len else "-"),
             head or "-")
+
+
+#: 数据同步 type → 语义（docs/BLE下行数据解析.md §3.4，反汇编硬证据定名）
+DATA_TYPE_NAMES = {
+    0x20: "total count 总量计数",
+    0x21: "sports data 运动记录",
+    0x22: "PLAN sports 计划运动",
+    0x23: "HR data 心率",
+    0x24: "SLEEP data 睡眠",
+    0x25: "STATISTICS 统计",
+    0x26: "TIME STEP 时间步数",
+}
+
+
+async def run_fetch_type(addr: str, dtype: int, uid: int = 0,
+                         verbose: bool = True) -> int:
+    """针对性请求一个数据 type（0x20..0x26），收齐所有分包后结构化解析。
+
+    真机一通即可攻 0x23 心率 / 0x24 睡眠——这两个反汇编证实存在、但抓包从没抓到过的类型。
+    与 --probe 的区别：probe 是遍历发现（且 payload 结构未定），这里是精确取一个已知 type。
+
+    Returns: 0=拿到数据并解析; 1=无回包/该 type 无数据; 2=连接或参数错误。
+    """
+    import time as _time
+
+    if dtype not in DATA_TYPE_NAMES:
+        print("不支持的 type 0x%02X（可用 0x20..0x26）" % dtype, file=sys.stderr)
+        return 2
+
+    cli = W2Client(addr, verbose=verbose)
+    try:
+        await cli.connect()
+    except Exception as exc:  # noqa: BLE001
+        print("连接失败：%s" % exc, file=sys.stderr)
+        return 2
+
+    try:
+        # ---- bootstrap 最小集 W0-W3 ----
+        resp = await cli.sync_version()
+        print("bootstrap sync_version -> %s" % (" ".join(resp["texts"]) or "<空>"))
+        resp = await cli.sync_time(int(_time.time()), 28800000)
+        print("bootstrap sync_time    -> %s" % (" ".join(resp["texts"]) or "<空>"))
+        if uid:
+            try:
+                await cli.bind(uid)
+                await cli.login(uid)
+                print("bootstrap bind/login(uid=%d) OK" % uid)
+            except Exception as exc:  # noqa: BLE001
+                print("⚠ bind/login 失败（%s），数据请求可能静默" % exc, file=sys.stderr)
+        else:
+            print("⚠ 未给 --uid：缺 login 时数据请求会全部静默（实现方案 §5.0）",
+                  file=sys.stderr)
+
+        # ---- 0xfe 清空/进入数据模式（真机实测：不加则 0x23/0x24 静默）----
+        # 必须把 0xfe 的回包读干净（读到空为止），否则状态机没复位，
+        # 后续数据请求会静默。只读一次是不够的。
+        await cli._client.write_gatt_char(
+            CHAR_TX_UUID, build_excd(0xfe, b"\x00", tag=3), response=True)
+        for _ in range(8):
+            try:
+                _chunk = bytes(await asyncio.wait_for(
+                    cli._client.read_gatt_char(CHAR_RX_UUID), timeout=0.5))
+            except asyncio.TimeoutError:
+                break
+            if not _chunk:
+                break
+        await asyncio.sleep(0.6)
+
+        # ---- 请求指定 type ----
+        tag = tag_of(0x20)
+        pkt = build_probe_frame(0x20, dtype, tag=tag)
+        print("\n请求 type=0x%02X (%s)  cmd=0x20 tag=%d" % (
+            dtype, DATA_TYPE_NAMES[dtype], tag))
+        print("TX %s" % pkt.hex())
+        await cli._client.write_gatt_char(CHAR_TX_UUID, pkt, response=True)
+
+        # ---- 循环读，收齐所有信封 ----
+        raw = b""
+        empty_streak = 0
+        for _ in range(20):
+            try:
+                chunk = bytes(await asyncio.wait_for(
+                    cli._client.read_gatt_char(CHAR_RX_UUID), timeout=0.6))
+            except asyncio.TimeoutError:
+                chunk = b""
+            if not chunk:
+                empty_streak += 1
+                if empty_streak >= 3:
+                    break
+                continue
+            empty_streak = 0
+            raw += chunk
+            if verbose:
+                print("RX[%d] %s" % (len(raw), chunk.hex()))
+
+        if not raw:
+            print("⚠ 无回包：该 type 可能无数据，或缺 bind/login", file=sys.stderr)
+            return 1
+
+        # 每个信封里各带一帧；按帧[2]（序号）收集 payload 再拼。
+        # 帧头 A0 [1]=总数 [2]=序号（设备回包方向与请求相反，见实现方案 §4）。
+        by_seq: dict = {}
+        for _text, extra in split_envelopes(raw):
+            i = extra.find(b"\xa0")
+            if i < 0:
+                continue
+            fr = extra[i:]
+            try:
+                p = parse_frame(fr)
+            except ValueError:
+                continue
+            seq = p["total"]   # frame[2] 实为包序号
+            by_seq.setdefault(seq, p["payload"])
+        payload = b"".join(by_seq[k] for k in sorted(by_seq))
+
+        print("\n收齐 %d 包，组装 payload %d B" % (len(by_seq), len(payload)))
+        print("payload: %s" % payload.hex(" "))
+
+        # ---- 结构化解析 ----
+        try:
+            here = os.path.dirname(os.path.abspath(__file__))
+            if here not in sys.path:
+                sys.path.insert(0, here)
+            import w2_data_parser as dp
+            d = dp.parse_payload(payload)
+            print("\n=== 结构化解析 ===")
+            print(json.dumps(d, ensure_ascii=False, indent=2, default=str))
+        except Exception as exc:  # noqa: BLE001
+            print("⚠ 解析失败：%s" % exc, file=sys.stderr)
+        return 0
+    finally:
+        await cli.disconnect()
 
 
 async def run_probe(addr: str, out_path: str, uid: int = 0,
@@ -1176,7 +1308,7 @@ def check_replay_offline(capture_name: str = "capture_writes.json",
     # 绑定载荷构造器必须能整包复现抓包 W2/W3（§5.3）
     by_idx = {it.idx: it for it in plan}
     if 2 in by_idx and 3 in by_idx:
-        pay = build_bind_payload(00000000, "MyPhone   ", 0x0000000000000000)
+        pay = build_bind_payload(43630099, "Xiaomi 13 ", 0x7EFF53F66D6E5C18)
         emit(build_excd(0x01, pay, 1).hex() == by_idx[2].sent_hex,
              "build_bind_payload 复现 W2", "%d B 载荷" % len(pay))
         emit(build_excd(0x03, pay, 1).hex() == by_idx[3].sent_hex,
@@ -1379,7 +1511,7 @@ def run_demo() -> int:
     demo_packets = [
         ("W0  版本查询", build_sync_reqv()),
         ("W1  对时", build_sync_time(1795510088, 28800000)),
-        ("W2  绑定 uid=00000000", build_excd(0x01, build_bind_payload(00000000), tag=1)),
+        ("W2  绑定 uid=43630099", build_excd(0x01, build_bind_payload(43630099), tag=1)),
         ("W4  状态查询 tag=6", build_excd(0x01, b"\x00", tag=6)),
         ("W22 数据同步 cmd31 tag=2", build_excd(0x31, bytes.fromhex(
             "31280102000150225bb30821913d978e746bed63c2a69bc401100001502245504f5f47525f392e444154"), tag=2)),
@@ -1499,10 +1631,36 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         help="只重放前 N 条（bootstrap 消融用）")
     parser.add_argument("--replay-skip", default="", metavar="4,5",
                         help="跳过指定 idx，逗号分隔（bootstrap 消融用）")
+    parser.add_argument("--fetch-type", type=lambda s: int(s, 0), metavar="TYPE",
+                        help="针对性请求一个数据 type（0x20..0x26，如 0x23 心率/0x24 睡眠；"
+                             "也接受十进制），收齐分包后结构化解析；配合 --dry-run 只打印将发的帧")
     args = parser.parse_args(argv)
 
     probe = args.probe or args.probe_dry_run or args.dry_run
     dry = args.dry_run or args.probe_dry_run
+
+    # 0a) fetch-type + 干跑：打印将发的帧，不连设备
+    if args.fetch_type is not None and dry:
+        dt = args.fetch_type
+        if dt not in DATA_TYPE_NAMES:
+            print("不支持的 type 0x%02X（可用 0x20..0x26）" % dt, file=sys.stderr)
+            return 2
+        pkt = build_probe_frame(0x20, dt, tag=tag_of(0x20))
+        print("--fetch-type 0x%02X (%s) --dry-run：将发送" % (dt, DATA_TYPE_NAMES[dt]))
+        print("TX %s" % pkt.hex(" "))
+        return 0
+
+    # 0b) fetch-type + 地址：连真机针对性取一个 type
+    if args.fetch_type is not None and args.addr and not dry:
+        try:
+            return asyncio.run(run_fetch_type(args.addr, args.fetch_type,
+                                              uid=args.uid))
+        except ImportError:
+            print("缺少 bleak：pip install bleak", file=sys.stderr)
+            return 2
+        except Exception as exc:  # noqa: BLE001
+            print("真机连接失败：%s" % exc, file=sys.stderr)
+            return 2
 
     # 0) 重放 + 干跑：只做结构自检
     if args.replay and dry:

@@ -63,6 +63,7 @@ APP_SRC = main.c \
           hal/drivers/w2_bmi160.c \
           hal/drivers/w2_yas533.c \
           hal/drivers/w2_mt2511.c \
+          hal/drivers/w2_touch_it7258.c \
           hal/drivers/w2_dbg.c \
           hal/gnss/w2_gnss.c \
           $(MINMEA_PATH)/minmea.c
@@ -204,6 +205,57 @@ ifeq ($(W2_LOWBATT_GUARD),1)
 ARM_CFLAGS += -DW2_LOWBATT_GUARD
 endif
 
+# ---- 触摸（IT7258 裸机 polling 驱动）----
+# 之前因为"刷入后设备反复回 BROM"被怀疑是它导致开机崩溃，加了宏门控默认关闭。
+# 2026-11-25 复盘证明那是误判（PID 与 BROM 相同 + BROM 15s 超时 + 熄屏三者叠加），
+# 触摸代码本身无罪。诊断口径：STAT? 的 tpbus/tpprobe/tprd/tpfl
+#   tpbus=255   没探到 IT7258（未编译进来或器件不在位）
+#   tpbus=0/2   探测到的 I2C 总线号
+#   tpprobe     应答的器件数
+#   tprd/tpfl   polling 读成功/失败次数
+# 回退：make W2_TOUCH_ENABLE=0
+W2_TOUCH_ENABLE ?= 0
+ifeq ($(W2_TOUCH_ENABLE),1)
+ARM_CFLAGS += -DW2_TOUCH_ENABLE
+endif
+
+# ---- Hub T3 邮箱数据链路轮询（W2_HUB_T3_ENABLE）----
+# 2026-12-14：T3（hub 邮箱收发）已按官方反汇编实现到 w2_hub.c。
+# 打开后 1Hz 主循环调 w2_hub_poll()：非阻塞，只读一次邮箱寄存器 0x180010C0，
+# 无包立即返回；收包做 CRC 校验并记入 w2_hub_t3_stat() 快照（CDC HUBT3 看）。
+# 主动下发 0x1090 查询/0x1091 配置由 CDC HUBT3 命令触发，不在这里做。
+# 前置：hub 固件需先用 HUBDL 下发并启动；否则读回噪声，统计记 pkt_bad_hdr，
+# 无副作用。回退：make W2_HUB_T3_ENABLE=0
+W2_HUB_T3_ENABLE ?= 1
+ifeq ($(W2_HUB_T3_ENABLE),1)
+ARM_CFLAGS += -DW2_HUB_T3_ENABLE
+endif
+
+# ---- 充电动作隔离开关（W2_CHARGER_DISABLE）----
+# 2026-11-25 真机定位结论：应用能完整启动到主循环，最后一次阶段号为 18
+# （W2_ST_CHG_CFG_DONE），即 w2_charger_service_1hz() 第一次 apply_config
+# 走完之后就复位。插着 USB（plugged=true）才走这条路，用电池不走 —— 与
+# 41af217 记录的"满电 + USB 在位才复位循环"完全吻合。
+#
+# 打开本开关：service_1hz 直接返回，不探测、不配置、不 enable、不喂充电
+# 看门狗。代价是充电完全不工作（电池靠硬件兜底小电流），但可以干净地验证
+# "应用在没有充电动作时能否稳定运行 + USB 能否枚举"。
+# 回退：make W2_CHARGER_DISABLE=0
+W2_CHARGER_DISABLE ?= 0
+ifeq ($(W2_CHARGER_DISABLE),1)
+ARM_CFLAGS += -DW2_CHARGER_DISABLE
+endif
+
+# ---- 低电流启动实验（W2_LOW_CURRENT_BOOT）----
+# 2026-11-25：原厂镜像能稳定启动、自研镜像在 BROM 循环，唯一变量是电池
+# 供电状态（同一份代码 11-12 曾真机跑通）。开机背光 60% + 传感器轨 + 充电
+# 动作叠加，弱电时会掉电复位。打开本开关后背光保持熄灭，配合
+# W2_CHARGER_DISABLE=1 做启动电流二分。仅用于定位，不作发布配置。
+W2_LOW_CURRENT_BOOT ?= 0
+ifeq ($(W2_LOW_CURRENT_BOOT),1)
+ARM_CFLAGS += -DW2_LOW_CURRENT_BOOT
+endif
+
 # ---- 诊断开关（默认全关，需要时再逐条打开） ----
 # W2_BOOT_REPORT  —— 开机自检报告：写 flash（0x08380000 起）记录构建指纹、
 #                    各外设 init 结果、I2C 扫描位图、PMU 快照、LVGL 单次 flush
@@ -313,6 +365,7 @@ ARM_PORT = port/linkit/w2_port_linkit.c \
            port/linkit/w2_platform.c \
            hal/drivers/w2_hub.c \
            hal/drivers/w2_charger.c \
+           hal/drivers/w2_wifi_probe.c \
            hal/drivers/w2_lcd_nt35350.c
 
 # 启动代码 + 系统初始化（缺了它们链接会因为找不到 Reset_Handler 入口，

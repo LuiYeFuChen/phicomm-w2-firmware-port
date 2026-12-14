@@ -17,7 +17,28 @@
  *  · 块读（官方函数 0x08022478）：发 5 字节 [0x0A][addr 大端×4]，
  *      收 len+9 字节，数据在 rx+9 起（rx 前 5 字节为命令回显、
  *      rx[5..8] 为状态）。
- *  · 邮箱下发（官方函数 0x0802236C，T3 用）：[0x0B][40 00 00 00][包体]。
+ *  · 邮箱下发（官方函数 0x0802236C，T3 用）：[0x0B][40 00 00 00][包体]，
+ *      send_length = 包体长 + 5（官方定长 275 = 270+5）。
+ *
+ * 【T3 邮箱包格式 · 2026-12-14 capstone 反汇编实证】
+ *  构造核心 0x0801EDD8，包起点 pkt = buf+3（指向 0x31）。以 pkt 为基准：
+ *    pkt[0]    = 0x31 ('1'，magic)
+ *    pkt[1..4] = seq，32 位小端（全局递增计数器）
+ *    pkt[5..8] = cmd，32 位小端（0x1090 查询 / 0x1091 配置，见 0x08020DE0/E60）
+ *    pkt[9]    = data_len（数据字节数）
+ *    pkt[10..] = data（data_len 字节）
+ *    pkt[10+data_len .. +14] = CRC-32 小端 4 字节
+ *    整包长 = data_len + 14（0x0801EE3A: sl = r7+0xe，r7=data_len）
+ *  CRC：官方 0x0801ED4C，poly=0x04C11DB7（nibble 表 @0x081902CC，
+ *    table[1]=0x04C11DB7 已提取验证），init=0xFFFFFFFF（0x0801EDB4
+ *    mov r2,#-1），xorout=0（0x0801EDB0 直接 memcmp 包尾）。
+ *    覆盖 pkt[0 .. data_len+10)（0x0801EE56 r1=data_len+0xa），
+ *    CRC 校验函数 0x0801EDB0：pkt[9]=data_len，对比 pkt[10+len..14]。
+ *  下发帧封装 0x0802236C：tx[0]=0x0B, tx[1..4]=0x00000040,
+ *    tx[5..]=整包, send_length=包长+5。
+ *  收事件 0x0802258C：轮询 reg 0x180010C0 最多 15 次 → 块读命令 0x0A
+ *    地址 0x40000200（pc 常量 0x08022638）、长度 0x11A=282
+ *    → 从 rx[0] 逐字节扫 0xFF 后跟 0x31（上限 0x10C=268）→ pkt[9]+14 为包长。
  *
  * 【SPI 配置证据】官方 0x080226F4（总线初始化入口）在栈上构造
  *  hal_spi_master_config_t{6291456, slave=0, bit_order=1(MSB),
@@ -36,6 +57,7 @@
 
 #include "w2_hub.h"
 #include "w2_hub_fw.h"         /* W2_HUB_FW_DRAM / W2_HUB_FW_IRAM         */
+#include "w2_hal.h"            /* w2_hal_delay_ms：收事件轮询间隔         */
 
 /* ---- SPI 通道参数（全部来自官方固件实证，见文件头注释） ---- */
 #define W2_HUB_SPI_PORT     HAL_SPI_MASTER_3
@@ -511,3 +533,267 @@ int32_t w2_hub_download(void)
     }
     return (s_dl_stat.ok != 0u) ? 0 : rc;
 }
+
+/* ==================================================================
+ * T3 —— hub 邮箱数据链路
+ * 全部算法/帧格式来自官方反汇编（见文件头 T3 段），字段语义未确认处
+ * 只做原始包快照与计数，不臆造传感器值。
+ * ================================================================== */
+
+static w2_hub_t3_stat_t s_t3_stat;
+static uint32_t         s_t3_seq;      /* 下发包序列号，官方存 ctx+4 全局递增 */
+
+const w2_hub_t3_stat_t *w2_hub_t3_stat(void)
+{
+    return &s_t3_stat;
+}
+
+/* CRC-32/MPEG-2：poly=0x04C11DB7，init=0xFFFFFFFF，xorout=0，非反射。
+ * nibble 表在栈上按官方多项式生成（与 0x081902CC 提取表逐项核对一致：
+ * table[1]=0x04C11DB7、table[2]=0x09823B6E、table[3]=0x0D4326D9…）。
+ * 官方 0x0801ED4C：按 4 字节字 eor 后 8 次 `crc = tbl[crc>>28]^(crc<<4)`，
+ * 尾部不足 4 字节组装成小端 word 同样处理。 */
+uint32_t w2_hub_crc32(const uint8_t *data, uint32_t len)
+{
+    uint32_t tbl[16];
+    uint32_t crc = 0xFFFFFFFFu;
+    uint32_t i, j, k;
+
+    for (i = 0u; i < 16u; i++) {
+        uint32_t c = i << 28;
+        for (j = 0u; j < 4u; j++) {
+            c = (c & 0x80000000u) ? ((c << 1) ^ 0x04C11DB7u) : (c << 1);
+        }
+        tbl[i] = c;
+    }
+
+    i = 0u;
+    while ((i + 4u) <= len) {
+        uint32_t w = (uint32_t)data[i] |
+                     ((uint32_t)data[i + 1u] << 8) |
+                     ((uint32_t)data[i + 2u] << 16) |
+                     ((uint32_t)data[i + 3u] << 24);
+        crc ^= w;
+        for (k = 0u; k < 8u; k++) {
+            crc = tbl[crc >> 28] ^ (crc << 4);
+        }
+        i += 4u;
+    }
+    if (i < len) {
+        uint32_t w = 0u;
+        for (j = 0u; j < (len - i); j++) {
+            w |= (uint32_t)data[i + j] << (8u * j);
+        }
+        crc ^= w;
+        for (k = 0u; k < 8u; k++) {
+            crc = tbl[crc >> 28] ^ (crc << 4);
+        }
+    }
+    return crc;   /* xorout=0 */
+}
+
+/* 构造邮箱包体到 buf（pkt 格式见文件头），返回整包长 = data_len+14。
+ * buf 容量须 ≥ W2_HUB_T3_PKT_MAX。 */
+static uint32_t w2_hub_pkt_build(uint8_t *buf, uint32_t cmd,
+                                 const uint8_t *data, uint32_t data_len)
+{
+    uint32_t seq = s_t3_seq++;
+    uint32_t crc;
+    uint32_t i;
+
+    buf[0] = 0x31u;                              /* magic '1' */
+    buf[1] = (uint8_t)(seq & 0xFFu);             /* seq 小端 */
+    buf[2] = (uint8_t)((seq >> 8) & 0xFFu);
+    buf[3] = (uint8_t)((seq >> 16) & 0xFFu);
+    buf[4] = (uint8_t)((seq >> 24) & 0xFFu);
+    buf[5] = (uint8_t)(cmd & 0xFFu);             /* cmd 小端 */
+    buf[6] = (uint8_t)((cmd >> 8) & 0xFFu);
+    buf[7] = (uint8_t)((cmd >> 16) & 0xFFu);
+    buf[8] = (uint8_t)((cmd >> 24) & 0xFFu);
+    buf[9] = (uint8_t)(data_len & 0xFFu);        /* data_len */
+    if ((data != NULL) && (data_len != 0u)) {
+        for (i = 0u; i < data_len; i++) {
+            buf[10u + i] = data[i];
+        }
+    }
+    crc = w2_hub_crc32(buf, data_len + 10u);     /* 覆盖 pkt[0..len+10) */
+    buf[10u + data_len]      = (uint8_t)(crc & 0xFFu);
+    buf[11u + data_len]      = (uint8_t)((crc >> 8) & 0xFFu);
+    buf[12u + data_len]      = (uint8_t)((crc >> 16) & 0xFFu);
+    buf[13u + data_len]      = (uint8_t)((crc >> 24) & 0xFFu);
+    return data_len + 14u;
+}
+
+int32_t w2_hub_mailbox_send(uint32_t cmd, const uint8_t *data, uint32_t data_len)
+{
+    static uint8_t pkt[W2_HUB_T3_PKT_MAX];   /* 包体（非 DMA，无须对齐） */
+    uint32_t pkt_len;
+    int32_t  rc;
+
+    if ((data == NULL && data_len != 0u) ||
+        (data_len > (W2_HUB_T3_PKT_MAX - 14u))) {
+        return -1;
+    }
+
+    pkt_len = w2_hub_pkt_build(pkt, cmd, data, data_len);
+
+    /* 0x0B 帧封装（官方 0x0802236C）：tx[0]=0x0B，tx[1..4]=0x40 小端 4 字节，
+     * tx[5..]=包体；send_length = pkt_len + 5。 */
+    (void)memset(s_hub_tx, 0xFF, sizeof(s_hub_tx));
+    s_hub_tx[0] = 0x0Bu;
+    s_hub_tx[1] = 0x40u;
+    s_hub_tx[2] = 0x00u;
+    s_hub_tx[3] = 0x00u;
+    s_hub_tx[4] = 0x00u;
+    (void)memcpy(&s_hub_tx[5], pkt, pkt_len);
+
+    rc = (int32_t)hal_spi_master_send_dma_blocking(W2_HUB_SPI_PORT,
+                                                   s_hub_tx, pkt_len + 5u);
+    if (rc == 0) {
+        s_t3_stat.cmd_sent++;
+        s_t3_stat.last_cmd = cmd;
+        s_t3_stat.last_seq = s_t3_seq - 1u;
+    } else {
+        s_t3_stat.cmd_fail++;
+    }
+    return rc;
+}
+
+int32_t w2_hub_t3_start(void)
+{
+    static const uint8_t query_data[8] = { 0u };  /* 0x1090 查询载荷 8B；
+                                                   * 内容语义官方未确认，填 0
+                                                   * 作保守 probe，真机看响应。 */
+    return w2_hub_mailbox_send(W2_HUB_CMD_QUERY_SENSORS, query_data,
+                               (uint32_t)sizeof(query_data));
+}
+
+/*  hub 邮箱收包专用块读：官方 0x0802258C 直接 SPI 收发 0x11A=282 字节，
+ *  扫描从 rx[0] 起（含 hub 返回的 0xFF 前导），不走 w2_hub_blk_read 的
+ *  rx+9 数据约定。发送帧 [0x0A][addr 大端 0x40000200]，其余 0xFF。 */
+static int32_t w2_hub_mbox_frame_recv(void)
+{
+    hal_spi_master_send_and_receive_config_t xfer;
+    uint32_t total = 282u;   /* 0x11A，官方定长 */
+
+    (void)memset(s_hub_tx, 0xFF, total);
+    (void)memset(s_hub_rx, 0x00, total);
+    s_hub_tx[0] = 0x0Au;
+    s_hub_tx[1] = 0x40u;     /* 0x40000200 大端 */
+    s_hub_tx[2] = 0x00u;
+    s_hub_tx[3] = 0x02u;
+    s_hub_tx[4] = 0x00u;
+
+    xfer.send_data      = s_hub_tx;
+    xfer.send_length    = total;
+    xfer.receive_buffer = s_hub_rx;
+    xfer.receive_length = total;
+
+    return (int32_t)hal_spi_master_send_and_receive_dma_blocking(W2_HUB_SPI_PORT,
+                                                                 &xfer);
+}
+
+int32_t w2_hub_event_recv(uint8_t *out, uint32_t *out_len, uint32_t timeout)
+{
+    uint32_t mbox = 0u;
+    uint32_t i, k;
+    int32_t  rc;
+
+    if (out == NULL || out_len == NULL) {
+        return -1;
+    }
+
+    /* ① 轮询邮箱寄存器 0x180010C0（官方最多 15 次） */
+    for (i = 0u; i <= timeout; i++) {
+        rc = w2_hub_reg_read(W2_HUB_REG_MAILBOX, &mbox);
+        if (rc != 0) {
+            return rc;
+        }
+        if (mbox != 0u) {
+            break;
+        }
+        if (i < timeout) {
+            w2_hal_delay_ms(1u);
+        }
+    }
+    s_t3_stat.mbox_seen++;
+    if (mbox == 0u) {
+        return 1;   /* 无包 */
+    }
+
+    /* ② 块读邮箱 RAM（282B） */
+    rc = w2_hub_mbox_frame_recv();
+    if (rc != 0) {
+        return rc;
+    }
+
+    /* ③ 扫 0xFF + 0x31 包头（官方从 rx[0] 起，上限 0x10C=268），
+     *    pkt 指向 0x31 字节；包长 = pkt[9]+14。 */
+    for (k = 0u; k < 0x10Cu; k++) {
+        if (s_hub_rx[k] == 0xFFu && s_hub_rx[k + 1u] == 0x31u) {
+            uint8_t *pkt = &s_hub_rx[k + 1u];
+            uint32_t data_len;
+            uint32_t pkt_len;
+            uint32_t crc;
+            uint32_t n;
+
+            /* pkt[9] 是长度字段，读它之前须确保没越过收到的 282 字节 */
+            if ((k + 1u + 10u) > 282u) {
+                continue;
+            }
+            data_len = pkt[9];
+            pkt_len = data_len + 14u;
+
+            /* 双重边界：整包长 ≤ 快照上限，且不越出 282B 接收缓冲，
+             * 否则是噪声误命中 0xFF31，跳过继续扫下一个包头。 */
+            if (pkt_len > W2_HUB_T3_PKT_MAX ||
+                (k + 1u + pkt_len) > 282u) {
+                s_t3_stat.pkt_bad_hdr++;
+                continue;
+            }
+
+            /* ④ CRC 校验：覆盖 pkt[0..data_len+10)，对比包尾 4B 小端 */
+            crc = w2_hub_crc32(pkt, data_len + 10u);
+            s_t3_stat.last_crc_ok =
+                (pkt[10u + data_len]      == (uint8_t)(crc & 0xFFu) &&
+                 pkt[11u + data_len]      == (uint8_t)((crc >> 8) & 0xFFu) &&
+                 pkt[12u + data_len]      == (uint8_t)((crc >> 16) & 0xFFu) &&
+                 pkt[13u + data_len]      == (uint8_t)((crc >> 24) & 0xFFu)) ? 1u : 0u;
+
+            /* 快照：命令字 / 长度 / 前 32 字节（字段语义未确认，原样保留） */
+            s_t3_stat.last_evt_cmd =
+                (uint32_t)pkt[5] | ((uint32_t)pkt[6] << 8) |
+                ((uint32_t)pkt[7] << 16) | ((uint32_t)pkt[8] << 24);
+            s_t3_stat.last_pkt_len = pkt_len;
+            for (n = 0u; n < W2_HUB_T3_SNAP_MAX && n < pkt_len; n++) {
+                s_t3_stat.last_pkt[n] = pkt[n];
+            }
+
+            if (s_t3_stat.last_crc_ok == 0u) {
+                s_t3_stat.pkt_crc_fail++;
+                return -2;   /* CRC 失败：包已快照，供离线拟合 init/xorout */
+            }
+
+            for (n = 0u; n < pkt_len && n < *out_len; n++) {
+                out[n] = pkt[n];
+            }
+            *out_len = pkt_len;
+            s_t3_stat.pkt_ok++;
+            return 0;
+        }
+    }
+
+    s_t3_stat.pkt_bad_hdr++;
+    return -4;   /* 未找到包头 */
+}
+
+void w2_hub_poll(void)
+{
+    uint8_t  pkt[W2_HUB_T3_PKT_MAX];
+    uint32_t len = (uint32_t)sizeof(pkt);
+
+    s_t3_stat.poll_calls++;
+    /* timeout=0：只读一次邮箱寄存器，无包立即返回，不阻塞主循环 */
+    (void)w2_hub_event_recv(pkt, &len, 0u);
+}
+

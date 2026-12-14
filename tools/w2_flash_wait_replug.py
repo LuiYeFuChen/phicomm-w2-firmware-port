@@ -34,7 +34,7 @@ def wait_appear(timeout=120):
         time.sleep(0.05)
     return None
 
-def coda_flash(port, timeout=25):
+def coda_flash(port, timeout=240):
     log = os.path.join(WIN, 'flash_replug.log')
     with open(log, 'wb') as f:
         p = subprocess.Popen([os.path.join(WIN, 'coda.exe'),

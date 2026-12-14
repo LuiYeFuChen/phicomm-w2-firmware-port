@@ -12,8 +12,8 @@
 | 问题 | 结论 | 置信度 |
 |------|------|--------|
 | hub 接口 | **SPI3（HAL_SPI_MASTER_3），pin25/26/27/28 mode5，硬件片选（MA_SPI3_A_CS）** | 高（官方代码直证） |
-| SPI 模式/时钟 | **CPOL=0 / CPHA=1（mode 1），时钟 6291456 Hz**；数据 4 字节对齐（DMA 约束） | 高 |
-| 协议形态 | **MTK nanohub 类"寄存器+邮箱"协议**，非 Bosch BHI：SPI 帧 = `[命令字节][4字节大端地址][数据]`；hub 寄存器窗口 `0x1800xxxx`，RAM 窗口 dram `0x40000400` / iram `0x40080000` | 高（帧格式）/ 中（命令语义） |
+| SPI 模式/时钟 | **CPOL=0 / CPHA=0（PHASE0），时钟 6291456 Hz**；数据 4 字节对齐（DMA 约束）。⚠ 2026-11-25 修正：原文写 CPHA=1 是把 `bit_order` 字节误读成 phase，代码 `w2_hub.c:24-28,45` 实证为 PHASE0【证】 | 高（代码侧）/ 真机未闭环 |
+| 协议形态 | **MTK nanohub 类"寄存器+邮箱"协议**：SPI 帧 = `[命令字节][4字节大端地址][数据]`；hub 寄存器窗口 `0x1800xxxx`，RAM 窗口 dram `0x40000400` / iram `0x40080000`。⚠ "非 Bosch BHI"结论 2026-11-25 降级：传输层是 MTK 私有【证】，但下载载荷内有 `accPower/gyrPower/stepPower`、`HR Set Power: %d` 等 BHI 风格命名【证】——归属为厂商兼容层【推】，见 §1.3 | 高（帧格式）/ 中（命令语义） |
 | 固件下载 | 官方每次开机下发两块镜像：dram 0xA288 字节→0x40000400，iram 0x5100D 字节→0x40080000，**256 字节块写+回读校验**，最后写 `reg 0x18001000 = 0x5100D` 触发启动 | 高 |
 | 镜像来源 | 就在主控固件 `_re/code_0_2m.bin` 内：**偏移 0x19030C（dram，0xA800 区域）**、**0x19A684（iram）**。已提取至 `oem/cmh1000/`。镜像高熵（iram 整体熵 7.52）＝加密/压缩 blob，**我方无需解密，照抄下发，hub 端自解** | 高 |
 | 事件回收 | 主机**轮询 hub 寄存器 0x180010C0**（邮箱状态），读回缓冲中扫 `0xFF`+`'1'`(0x31) 包头，包长字段在偏移+9 | 中 |
@@ -45,6 +45,68 @@
 - **熵分析**（`oem/cmh1000/` 实测）：iram 整体熵 **7.522**，仅首 4K 块为 4.15（低熵头）；dram 整体熵 5.49、无高熵块（明文数据/表）。⇒ iram 主体为加密或压缩 blob。**无需逆**：官方固件原样下发、hub 端解密；我们也原样下发即可。
 - 字符串表：两镜像内**几乎无可读字符串**（仅少量乱码），不像 Bosch BHI/BHY 固件（BHI 有特征 meta event / FIFO 描述符 / "BHI" "BST" 字符串）。结合主控固件侧大量 `NANOHUB:` 日志（§2），判定为 **MTK 私有 nanohub 架构**（hw type 5254 = hub 型号，与 `AT+ESENSOR` 回显 `CWM SDK-VER ... hw type: 5254` 一致；CWM = 厂商/项目代号，镜像无字符串可交叉验证，标"未确认"）。
 - 向量表：镜像**不是**标准 Cortex-M 镜像（无 0x4008xxxx 栈顶+复位向量布局），由 hub 的 boot ROM 按头部入口 0x40080073 拉起。**不再需要 objdump 反汇编镜像本身**（加密态反汇编无意义）。
+
+### 1.3 ★ 2026-11-25 离线复核（三方一致性 + 归属张力点）
+
+**A. 下发数据三方一致性【证】——真机验证前消除的最大离线风险**：
+- `w2_hub_fw.h` 的 C 数组 `W2_HUB_FW_DRAM[0xA288]` == `os.dram...本机官方固件提取.bin` 前 0xA288 字节：**True**
+- `W2_HUB_FW_IRAM[0x5100D]` == `os.iram...本机官方固件提取.bin` 前 0x5100D 字节：**True**
+- 提取版 == `_re/code_0_2m.bin` 偏移 0x19030C/0xA800 与 0x19A684/0x51100 的切片：**True**
+- ⇒ **编译进固件的下发数据与官方内嵌镜像逐字节一致，来源可追溯**。排除"镜像版本错配/生成器错误导致下载失败"。
+- **纠正**：`os.checked.*` 是升级包版本，**不是** `HUBDL` 实际下发内容；实际下发的是 `os.*.本机官方固件提取.bin`（经 `w2_hub_fw.h` 编译进 rodata，`w2_hub.c:38` include）。两版差异：dram 共 31087B 不同，iram 共 322659B 不同【证】。
+
+**B. 固件基线 manifest（真机对照用）【证】**：
+| 文件 | 大小 | sha256 |
+|---|---:|---|
+| `os.checked.dram.0x40000400` | 43008 (0xA800) | `fa07eb01052012f93c2c03be6e0f90f4e34c258565c6cfda996ccafd480d8b04` |
+| `os.checked.iram.0x40080000` | 332288 (0x51200) | `8c889b6dc640661eaf7456e47a1e54a13bc6baecbdc0d1b906597a1d04e2d088` |
+| `os.dram...本机官方固件提取.bin` | 43008 (0xA800) | `4e37d616964b1aeeb1e21de8b708d1cb449f1b9283aa0464e05b91606a81e82d` |
+| `os.iram...本机官方固件提取.bin` | 332032 (0x51100) | `11208f7f997951141d22f48ccf3dc66550ad517445daf318ecb8642eb5682eea` |
+
+iram 头（两版相同）：`06 07 00 00` 版本、`00 04 08 40` 数据指针 0x40080400、`73 00 08 40` Thumb 入口 0x40080073【证】；dram 前 64B 全零。
+
+**C. BHI 归属张力点【证·字符串，归属【推】】**：dram 载荷偏移 0x720–0x7A0 存在
+`accPower/gyrPower/magPower/stepPower/flatPower/doubleTapPower/anyMotionPower/noMotionPower/stepCntPower`，
+0x52BC 起有 `%s accPower: on=%d, state=%s` 日志格式串，0x5C58 起有 `SUBSTATE_CONFIG_*/SUBSTATE_TASK_*/SUBSTATE_HB_*`
+状态机串，0x7250 有 `HR Set Power: %d`。而 `BHI` 字面量在两份镜像和主控固件中均 **0 命中**，`NANOHUB` 在主控固件 46 次。
+⇒ 传输层 MTK 私有【证】；hub 内部传感器 API 层可能是 Bosch BHI 风格兼容层【推】，**不改变实施方案**（下载协议取自主控反汇编）。
+
+### 1.4 ★ 2026-12-07 外部公开资料交叉验证（归属定案 + 三处独立印证）
+
+**A. 芯片归属定案【证·三方公开源】——放弃"Bosch 类"表述**：
+- CSDN《Android以及IoT设备传感器软件开发总结》（zoosenpin，2024-09-11）原文：
+  `Cywee CMH1000 sensor hub (tensilica CPU, 224KB DRAM, 336KB IRAM, SRAM 1V) is designed by Realtek, software is designed by Cywee.`
+  同文 2022-04-01 补注：`CMH1000 IC is designed by Realtek, software is designed by Cywee.` 并明确 CMH1000 带 PDR 算法。
+- **Cadence 官网合作伙伴页**（cadence.com/tensilica-ip/partners）：`CyweeMotion's Sensor Fusion Hub™ software has been optimized for Cadence Tensilica Fusion F1 DSP`。⇒ CPU 是 **Tensilica Xtensa Fusion F1**，与 Bosch BHI160 的 **ARC EM4** 是两套不同架构。
+- 联强国际代理页：CyweeMotion 为**台湾工研院（ITRI）spin-off**，客户含 HTC/Lenovo，产品定位 DSP-based motion & voice context hub。
+- ⇒ **定案**：CMH1000 = Realtek 设计 ASIC + Cywee（台湾奇崴）软件 + Tensilica Fusion F1 DSP，224KB DRAM/336KB IRAM/1V SRAM。§1.3 的"BHI 风格兼容层"降级解释成立：dram 内 `accPower/stepPower` 等命名是 Cywee 兼容 Android sensor stack 的命名习惯，**不代表芯片是 BHI**，不再作为归属疑点。
+
+**B. SPI 模式独立印证【证·第二信源】**：同作者 CSDN《SPI总线知识总结》给出 `mems_init.c` 代码：
+```c
+spi_config.polarity = HAL_SPI_MASTER_CLOCK_POLARITY0;
+spi_config.phase    = HAL_SPI_MASTER_CLOCK_PHASE0;
+```
+⇒ 外部独立资料确认 **CPOL=0/CPHA=0（mode 0）**，与 §0 的 2026-11-25 修正（原文把 bit_order 误读为 phase）一致。**排除我方按 mode1 实现的可能**。
+
+**C. ★ DataRAM 保留区与下载地址完美吻合【证·决定性交叉验证】**：
+同文原文：`CMH1000 sensorhub侧DataRAM开始地址保留1024字节，给SPI传输用，分成TX和RX，各512 bytes；sensorhub侧封包最大是269 bytes（包括header和payload）。`
+- 外部资料明确说的是 **DataRAM**（不是 IRAM）：DataRAM 基址 `0x40000000` 的前 1024B 留给 SPI 邮箱 ⇒ 有效数据从 **+0x400** 起。我方实测 **dram 下载目的恰为 `0x40000400` = 基址 +0x400**，逐字节吻合【证·决定性】。
+- IRAM 侧外部资料未提及；我方 iram 下载目的为基址 `0x40080000`（无偏移），但 iram 镜像头内的数据指针 `00 04 08 40` = **0x40080400 = 基址 +0x400**，与"镜像按 +0x400 布局"的惯例一致【证·旁证，非同一信源直接陈述】。
+- 外部说的"每侧 512B TX/RX 邮箱"✅ 解释了 §2.2 我方的"寄存器+邮箱"协议推断；"封包最大 269B"✅ 与 §2.2 实测包长 `pkt[+9]+14`、收事件 ≤268B、下发帧总长 275B 在同一量级（269~275）。
+- ⇒ **独立信源从协议设计层面证实了 §2.2 的邮箱模型**，T1/T2 的实现方向无需改。
+
+**D. Cywee 上层 host API 命名体系【证·GitHub `cwm2018/cmh1000-mt2523-doc`】**：
+该仓库（已克隆，`docs/content/virsens/virsens_sleeping.md`）是 CMH1000 睡眠虚拟传感器的 host 集成说明，暴露真实 API 形态：
+```c
+struct sensor_hub_sensor_params_t params;
+params.cmd = SH_CMD_HOST_SET_PARAM_POWER_STATUS;   /* 或 SH_CMD_HOST_SET_PARAM_DATE_TIME */
+params.data_addr = &pwr_state;
+sensor_manager_setSensorParameters(SENSOR_TYPE_SLEEPING, &params, len);
+```
+枚举：`pwr_state_id_t { SYS_PWR_AWAKE/SUSPEND/CHARGING/DISCHARGING/OPERATION/LEAVE_SLEEP }`；`struct system_time_t { day, time }`（day=1109 表示 11/09，time=1630 表示 16:30）。
+⇒ 印证 §2.3 的 `SH_CMD_*` 命令号体系与 T3 阶段"配置传感器/喂系统状态"语义；T3 若要接入睡眠/久坐虚拟传感器，需按此 API 语义送 `SYS_PWR_*` 与日期时间。
+
+**E. 公开资料边界**：三个渠道均无 CMH1000 底层 SPI 帧格式（命令字节/地址编码/CRC 参数）——网上只有 API 层与芯片参数。**结论：下载协议只能继续取自主控反汇编（我方路线是唯一可行路径）**，外部资料仅用于校验，不需改动 T1/T2 代码。
 
 ---
 
@@ -182,6 +244,53 @@ nanohub 主机栈整体位于 **0x0801E000–0x08022700** 区间。关键函数�
 ---
 
 ## 5. 未确认项 + 下一步验证法
+
+### 5.0 ★ 2026-11-25 代码侧实现状态与命令格式核对
+
+**实现状态【证·源码直读】**：T1 + T2 + T3 **均已完整实现且非 stub**。
+
+> **★ 2026-12-14 T3 补全**：用 capstone 反汇编官方 0x0801ED4C（CRC）、0x0801EDD8（命令构造）、0x0802236C（邮箱下发）、0x0802258C（收事件）、0x08020DE0/E60（0x1090/0x1091）后，T3 已落地：
+> - **包格式实证**：pkt[0]=0x31 / [1..4]=seq 小端 / [5..8]=cmd 小端 / [9]=data_len / [10..]=data / [10+len..14]=CRC 小端；整包长=data_len+14。
+> - **★ CRC 关键纠正**：官方是「**小端 word 变体**」——`ldr` 小端读 4 字节后 `crc^=word`（不是标准 CRC-32/MPEG-2 的大端注入）；poly=0x04C11DB7、init=0xFFFFFFFF、xorout=0、非反射 nibble 表 @0x081902CC（已提取前 8 项与生成表逐项核对一致）。`"123456789"` 自检值 = **0xAFF19057**（非标准 0x0376E6E7），构造与校验同函数故自洽。
+> - **实现**：`w2_hub_crc32()` / `w2_hub_mailbox_send()` / `w2_hub_t3_start()`（下发 0x1090 查询）/ `w2_hub_event_recv()`（轮询邮箱→块读 0x40000200/282B→0xFF+0x31 同步→CRC 校验）/ `w2_hub_poll()`，统计快照 `w2_hub_t3_stat()`。
+> - **接入**：Makefile `W2_HUB_T3_ENABLE=1`（默认开）→ 主循环 1Hz 调 `w2_hub_poll()`；CDC 新增 `HUBT3` 命令（下发查询+收包打印统计/原始包/CRC 自检）。字段语义未确认部分只做原始字节快照与计数，**不臆造**步数/心率。
+> - 编译通过：5 个 T3 函数符号落位 0x0801d748~0x0801da70，`w2_hub.c` 0 warning，产物 md5 `cf745edfbe25f0e1af1d864775b5ca5a`（含收包边界修正）。**未刷机**（等用户决定）。
+
+**【以下为 2026-11-25 历史状态记录】**：T1 + T2 已完整实现且非 stub，T3 **当时**完全未实现（全项目 Grep 无 `w2_hub_poll` 符号）。
+- T1：`w2_hub_init()`（`w2_hub.c:93`）→ `w2_hub_reg_read/write`（`:114/:156`）→ `w2_hub_blk_write/read`（`:205/:257`）→ `w2_hub_probe()`（`:332`，0x55/0xAA 两轮 256B 写读比对 + 逐阶段喂狗）。
+- T2：`w2_hub_download()`（`:407`，15 条寄存器表 `:385` + `w2_hub_dl_block/once`，重试 3 次）；镜像经 `w2_hub_fw.h` 编译进 rodata。
+- 修复链：`b9ae976`（T1+T2）→ `08944e8`（诊断增强，`st=1 wrc=-1` 定位 cache 问题）→ `1438d95`（DMA 缓冲移入 `.noncached`，nm 实证落位 0x00033ca0/0x00033aa0）。
+- **1438d95 之后无任何真机回归记录**——用户"等电池恢复后跑 HUB?/HUBDL"与此一致【证】。
+
+**精确命令格式【证·`port/linkit/w2_usb_cmd.c:285-292`】**：
+- `HUB?` 与 `HUBDL` 均**不接受任何参数**、无 hex 输入方式；大小写不敏感（逐字符 `|0x20`），要求 `len>=3`、前 3 字符为 `hub`，第 4 字符区分 `?` / `d`。
+- ⚠ **坑点**：`HUBDL` 分支只检查第 4 字符 `d`，**不校验第 5 字符**——`HUBD`/`HUBDxyz` 也会触发完整下载。真机务必精确输入 `HUBDL`。
+- 发送：`ser.write(b"HUB?\r\n")` / `ser.write(b"HUBDL\r\n")`，**必须关 DTR/RTS**（`:653-660` 有 DTR 上升沿软复位检测）。
+- `HUBDL` 同步阻塞 1–2s，内部逐块喂狗（`:463/482/491/510`），响应一次性发出。
+- 输出：`HUB?` → `HUB spi=<rc> probe=PASS|FAIL@... st=.. wrc=.. rrc=..` + `BLKW16`/`BLKR16` + `MBOX`/`BOOT`；
+  `HUBDL` → `HUBDL rc=0 att=<n> dram=<块数> iram=<块数> PASS` 或 `rc=<负> ph=<1..4> blk=<n> exp/act`。
+
+**文档与代码不一致（已由代码侧修正，本表同步）【证】**：
+| # | 原文 | 代码实证 |
+|---|---|---|
+| 1 | §0 CPHA=1 / mode 1 | `w2_hub.c:22-28,45` PHASE0（原文把 bit_order 误读为 phase） |
+| 2 | §2.2 写寄存器 13B 事务 | `w2_hub.c:10-12,152-171` 为 10B（tx[9]=0） |
+| 3 | §2.3 `reg 0x1800AE3C=0x00041040` | `w2_hub.c:382,390` 为 `0x00410400` |
+| 4 | §4 T1 ramtest 覆盖 0x37C00/0x54000 | 我方 probe 仅 256B 最小版（`w2_hub.c:332-376`） |
+
+**块写重排离线测试向量【证·离线仿真，真机待对拍】**：新增 `tools/w2_hub_blkvec.py`，
+纯 Python 复刻 `w2_hub.c:205-246` 帧构造，`--selftest` 4 项通过。真机 `HUB?` 的 `BLKW16`
+快照取自 probe 最后一轮（pattern 0xAA，`w2_hub.c:334/342`，`s_dbg_tx16` 在 `:239` 采样），
+期望值逐字节如下——**真机若不一致，说明块写重排或 SPI 发送路径有误，无需刷镜像即可定位传输层**：
+
+```
+addr=0x40000400 len=256 send_len=262
+BLKW16 (全 AA 轮): 05 40 00 04 00 AA AA AA AA AA AA AA AA AA AA AA
+BLKW16 (全 55 轮): 05 40 00 04 00 55 55 55 55 55 55 55 55 55 55 55
+递增 00..FF 轮:    05 40 00 04 00 07 06 05 04 03 02 01 00 0F 0E 0D
+```
+
+用法：`python tools/w2_hub_blkvec.py`（打印全部向量）/ `--selftest`（校验）。
 
 | # | 未确认 | 验证法 |
 |---|--------|--------|

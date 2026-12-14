@@ -57,8 +57,21 @@ uint32_t w2_dbg_last(void)             { return 0; }
 #define DBG_STEP_MS      W2_DBG_STEP_MS
 #define DBG_WDT_SECONDS  15u
 
-/* 顺带留个信标，将来若找到 BROM 可读的窗口还能直接用 */
-volatile uint32_t w2_dbg_slot[4];
+/* 阶段槽 —— 必须放在**非缓存**的 RAM 段。
+ *
+ * ⚠ 2026-11-25 真机定位到的坑：原来 slot 在 .bss（链接在 VRAM 0x1000xxxx）。
+ *   应用开启 data cache 之后，对 slot 的写只落到 cache，不会立刻写回物理 RAM；
+ *   而 BROM 是按物理地址读的，于是拿到的是**上一轮**的旧值。
+ *   实测铁证：用 0xD6 触发一次启动后，[i2c] 日志已经重新出现在 RAM 里
+ *   （证明应用确实跑到了 w2_i2c_init），但 slot 仍停在 stage=18/seq=55
+ *   纹丝不动 —— 典型的 cache 行没有回写。若照这个读数判断，会误以为
+ *   "应用根本没跑"，方向完全跑偏。
+ *
+ * .noncached_zidata 链接在 RAM(0x00000000) 段（见 main.c g_buf、
+ * w2_hub.c 的同款处理），BROM 直接按物理地址读即可，既不受 cache 影响，
+ * 也不需要做 VRAM→RAM 的别名换算。 */
+volatile uint32_t w2_dbg_slot[4]
+    __attribute__((section(".noncached_zidata"), aligned(8)));
 
 static uint32_t s_seq;
 static uint8_t  s_ready;

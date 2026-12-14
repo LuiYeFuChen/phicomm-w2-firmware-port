@@ -128,4 +128,82 @@ const w2_hub_dl_stat_t *w2_hub_dl_stat(void);
 /* 最近一次 w2_hub_init() 的返回码（0 = 成功） */
 int32_t w2_hub_init_rc(void);
 
+/* ==================================================================
+ * T3 —— hub 邮箱数据链路（2026-12-14 实现）
+ *
+ * 协议细节全部来自官方主控固件反汇编实证（见 w2_hub.c 文件头 T3 段），
+ * 已确认项照抄；字段语义未确认的部分只做「原始包快照 + 计数」，
+ * 绝不臆造步数/心率字段——需真机抓包后再逐字段对齐。
+ * ================================================================== */
+
+/* hub 邮箱命令字（官方 0x08020E60 / 0x08020DE0 实证） */
+#define W2_HUB_CMD_QUERY_SENSORS   0x1090u   /* 查询传感器列表 */
+#define W2_HUB_CMD_CONFIG_SENSOR   0x1091u   /* 配置传感器 enable/rate/latency */
+
+/* hub 上报事件 type（官方 nanohub 包 pkt[0..3] 命令字，字段语义待真机确认） */
+#define W2_HUB_EVT_DATA_SYNC       0x0021u   /* 0x21 数据同步（41B 记录，卡点1） */
+
+#define W2_HUB_T3_PKT_MAX          268u      /* 官方收包扫描上限 0x10C */
+#define W2_HUB_T3_SNAP_MAX         32u       /* 原始包快照保留前 32 字节 */
+
+/* T3 运行统计（CDC HUBT3 命令打印用） */
+typedef struct {
+    uint32_t poll_calls;    /* w2_hub_poll() 调用次数 */
+    uint32_t mbox_seen;     /* 邮箱寄存器非零（有包）次数 */
+    uint32_t pkt_ok;        /* 收到并通过 CRC 的事件包数 */
+    uint32_t pkt_crc_fail;  /* CRC 校验失败包数 */
+    uint32_t pkt_bad_hdr;   /* 包头同步失败次数 */
+    uint32_t cmd_sent;      /* 下发命令累计成功数 */
+    uint32_t cmd_fail;      /* 下发命令累计失败数 */
+    uint32_t last_cmd;      /* 最近一次下发命令字 */
+    uint32_t last_seq;      /* 最近一次下发序列号 */
+    uint32_t last_evt_cmd;  /* 最近一包的事件命令字（未确认语义，原样记录） */
+    uint32_t last_pkt_len;  /* 最近一包长度（pkt[9]+14） */
+    uint32_t last_crc_ok;   /* 最近一包 CRC 是否通过 */
+    uint8_t  last_pkt[W2_HUB_T3_SNAP_MAX];  /* 最近一包前 32 字节原始 hex */
+} w2_hub_t3_stat_t;
+
+/**
+ * @brief  CRC-32（poly=0x04C11DB7，init=0xFFFFFFFF，xorout=0，非反射，
+ *         nibble 表法）。官方 0x0801ED4C 逐行复刻，表 @0x081902CC。
+ *         注意是「小端 word 变体」：官方用 ldr 小端读 4 字节再 crc^=word，
+ *         与标准 CRC-32/MPEG-2 的大端注入不同（"123456789" 自检值
+ *         0xAFF19057，而非标准 0x0376E6E7）；构造与校验同函数故自洽。
+ *         覆盖长度参数 len 是「从 pkt[0] 起、含 data 的字节数」，
+ *         官方在构造包时传 data_len+10（见 0x0801EE56）。
+ */
+uint32_t w2_hub_crc32(const uint8_t *data, uint32_t len);
+
+/**
+ * @brief  下发一条 hub 邮箱命令（构造 0x0B 帧，内部完成 0x31 包头/seq/
+ *         cmd/len/data/CRC 组装，send_length = payload_len + 5）。
+ * @param  cmd  命令字（W2_HUB_CMD_QUERY_SENSORS / CONFIG_SENSOR / 原样命令号）
+ * @param  data 命令数据（可为 NULL，此时 data_len 必须为 0）
+ * @return 0 = 成功；负数 = SPI 失败
+ */
+int32_t w2_hub_mailbox_send(uint32_t cmd, const uint8_t *data, uint32_t data_len);
+
+/**
+ * @brief  读一包 hub 事件（轮询 0x180010C0 最多 timeout 次 → 块读
+ *         0x40000200/282B → 扫 0xFF+0x31 → 长度 pkt[9]+14 → CRC 校验）。
+ * @param  out      输出缓冲（至少 W2_HUB_T3_PKT_MAX 字节）
+ * @param  out_len  输入=缓冲容量，输出=包长度
+ * @return 0 = 收到合法包；1 = 邮箱无包/超时；<0 = SPI 或 CRC 错
+ */
+int32_t w2_hub_event_recv(uint8_t *out, uint32_t *out_len, uint32_t timeout);
+
+/**
+ * @brief  一次性 T3 bootstrap：下发 0x1090 查询传感器列表。
+ *         真机 HUBT3 命令调用；下发后由后续 w2_hub_poll() 收事件。
+ */
+int32_t w2_hub_t3_start(void);
+
+/**
+ * @brief  主循环周期调用（建议 1Hz）：非阻塞地尝试收一包事件并更新统计。
+ *         内部 timeout=0（只读一次邮箱寄存器，无包立即返回），不影响主循环节奏。
+ */
+void w2_hub_poll(void);
+
+const w2_hub_t3_stat_t *w2_hub_t3_stat(void);
+
 #endif /* W2_HUB_H */

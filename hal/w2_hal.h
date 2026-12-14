@@ -170,6 +170,12 @@ typedef struct {
 
 void w2_touch_init(void);
 bool w2_touch_read(w2_touch_point_t *pt);
+/* 触摸诊断（IT7258 裸机驱动）：探测到的 I2C 总线号（0/2，0xFF=未找到）、
+ * 探测到的器件数、读成功/失败次数。供 STAT? 输出，真机确认器件是否在位。 */
+uint8_t  w2_touch_bus(void);
+uint32_t w2_touch_probe_count(void);
+uint32_t w2_touch_read_count(void);
+uint32_t w2_touch_fail_count(void);
 
 /* ============ 定时/系统 ============ */
 /*

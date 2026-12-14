@@ -153,6 +153,17 @@ void w2_charger_service_1hz(void)
 {
     bool plugged = false;
 
+#ifdef W2_CHARGER_DISABLE
+    /* 隔离实验开关（make W2_CHARGER_DISABLE=1）：
+     * 2026-11-25 真机阶段槽证据 —— 应用能一路跑到主循环，最后一次 mark 是
+     * 18(W2_ST_CHG_CFG_DONE)，即本函数的 apply_config 走完就复位；且只有
+     * 插着 USB(plugged=true) 才触发。此处直接返回，把充电动作整体摘除，
+     * 用来验证"无充电动作时应用能否稳定运行、USB 能否正常枚举"。
+     * 注意：充电完全不工作，仅用于定位，不可作为发布配置。 */
+    s_charging = false;
+    (void)plugged;
+    return;
+#else
     (void)hal_charger_get_charger_detect_status(&plugged);
 
     if (plugged) {
@@ -188,4 +199,5 @@ void w2_charger_service_1hz(void)
 
     s_charging = plugged;
     w2_charger_read_regs();
+#endif /* W2_CHARGER_DISABLE */
 }

@@ -28,6 +28,7 @@
 #include "w2_lcd.h"
 #include "w2_dbg.h"                   /* w2_dbg_feed：关机前后喂狗 */
 #include "w2_pinmap.h"                /* 官方引脚表（tools/gen_pinmap.py 生成） */
+#include "w2_touch_it7258.h"          /* IT7258 触摸：裸机 polling 驱动 */
 #include "hal_display_pwm.h"          /* 背光 A/B 对照：DISP_PWM 占空比 */
 /* 本 SDK 是 FreeRTOS 版，没有 mtk_os.h（那是旧版 LinkIt ONE/7687 的 OS 抽象）。
  * 系统节拍直接用 FreeRTOS 的 tick API。 */
@@ -1355,6 +1356,7 @@ void w2_pmu_init(void)
      *    不 init 直接进 power-off，行为是未定义的。失败也不影响其他功能，
      *    所以只记录、不中断。 */
     (void)hal_sleep_manager_init();
+    w2_dbg_mark(W2_ST_PMU_SLEEPMGR);
 
     /* ③ 电源键 —— 2026-11-08 真机实测确认：不调用这里，按键完全失效。
      *
@@ -1379,11 +1381,13 @@ void w2_pmu_init(void)
         s_pwrkey_ok = (hal_keypad_powerkey_register_callback(w2_pwrkey_cb, NULL)
                        == HAL_KEYPAD_STATUS_OK);
     }
+    w2_dbg_mark(W2_ST_PMU_PWRKEY);
 
     /* ② 电量计：AUXADC 通道 + 分压比。失败时 w2_pmu_get_battery() 会退回
      *    "读不到就用上一次的值"，不会给出假数据。 */
     rc = hal_charger_meter_init();
     s_meter_ok = (rc == HAL_CHARGER_STATUS_OK);
+    w2_dbg_mark(W2_ST_PMU_METER);
 
     /* 把电量状态整体复位，保证"二次 init"也不会出现
      * "百分比无效、但滤波窗口里还留着上一轮样本"的半新半旧状态：
@@ -1552,14 +1556,22 @@ void w2_display_set_brightness(uint8_t pct)
 /* ============ 触摸 ============ */
 void w2_touch_init(void)
 {
-    /* W2 触摸为 I2C 电容屏，完整驱动见 SDK hal_touch */
+    /* 裸机 polling 版 IT7258：在 I2C0/I2C2 上探 0x46，不依赖 FreeRTOS。
+     * 探测结果可由 w2_touch_it7258_bus()/probe_count() 在 REPORT 里读出。 */
+    (void)w2_touch_it7258_init();
 }
 
 bool w2_touch_read(w2_touch_point_t *pt)
 {
-    (void)pt;
-    return false;   /* 占位，待接 SDK 触摸驱动 */
+    /* 主循环负责调 w2_touch_it7258_poll() 刷新缓存；这里只取缓存，
+     * 避免在 LVGL read_cb 上下文里做 I2C 读导致阻塞。 */
+    return w2_touch_it7258_cached(pt);
 }
+
+uint8_t  w2_touch_bus(void)          { return w2_touch_it7258_bus(); }
+uint32_t w2_touch_probe_count(void)  { return w2_touch_it7258_probe_count(); }
+uint32_t w2_touch_read_count(void)   { return w2_touch_it7258_read_count(); }
+uint32_t w2_touch_fail_count(void)   { return w2_touch_it7258_fail_count(); }
 
 /* ============ 系统 ============ */
 /*

@@ -97,6 +97,16 @@
 #define W2_ST_LCDINIT_PRIO  65
 #define W2_ST_LCDINIT_IRQ   66
 
+/* w2_pmu_init() 内部细分（67-69）：里面三个 SDK 调用任何一个都可能崩，
+ * 停在 4(I2C) 与 5(PMU) 之间时靠这三个号区分。
+ *   67 = hal_sleep_manager_init 返回
+ *   68 = hal_keypad_powerkey_init + 回调注册 完成
+ *   69 = hal_charger_meter_init 返回（AUXADC 电量计）
+ * 之后才轮到 main.c 里的 W2_ST_PMU(5)。 */
+#define W2_ST_PMU_SLEEPMGR  67
+#define W2_ST_PMU_PWRKEY    68
+#define W2_ST_PMU_METER     69
+
 void     w2_dbg_init(void);
 void     w2_dbg_mark(uint32_t stage);
 void     w2_dbg_done(void);

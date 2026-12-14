@@ -35,3 +35,11 @@ __pycache__/
 
 # 逆向分析中间产物（flash dump / 反汇编，体积大且与本仓库源码无关）
 _re/
+
+# 第三方参考源码克隆（MT5931 驱动/SmartWatch 表盘工具，体积大且非本项目产出）
+_refs/
+
+# 一次性临时输出（非逆向证据）
+tools/_boot_census.txt
+tools/_watch_status.txt
+_migrate_tmp/

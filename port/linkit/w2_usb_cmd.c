@@ -27,6 +27,8 @@
  *       "STAT?" -> 回运行期读数（uptime / flush ms / flushmax / LVGL 剩余堆）
  *       "HUB?"  -> hub SPI3 通道诊断（spi init / 存活探测 / 邮箱与启动寄存器）
  *       "HUBDL" -> hub 固件下载（dram+iram 块写回读校验，同步阻塞约 1~2 秒）
+ *       "HUBT3" -> hub T3 邮箱链路（下发 0x1090 查询 + 收包 CRC + 原始包快照）
+ *       "WIFI?" -> WiFi SDIO 物理层探测（MSDC1 初始化 + 读 MT5931 芯片ID）
  *     普通数据（非命令）原样回显，保持 CDC 调试通道可用。
  *
  * 关于「强制进 BROM」：MT2523 的 BootROM 是 mask ROM，上电瞬间若看到
@@ -47,6 +49,7 @@
 #include "hal/w2_hal.h"  /* w2_datetime_t / w2_time_get/set / w2_pmu_get_battery* / w2_pmu_is_charging */
 #include "hal/drivers/w2_hub.h"     /* w2_hub_*：SPI3 通道 / hub 探测 / 固件下载 */
 #include "hal/drivers/w2_charger.h" /* w2_charger_*：充电管理诊断寄存器读回 */
+#include "hal/drivers/w2_wifi_probe.h" /* w2_wifi_probe_*：MT5931 SDIO 物理层探测 */
 
 /* USB 栈里的全局结构体（usbacm_drv.c:48，非 static） */
 extern UsbAcm_Struct g_UsbACM;
@@ -93,6 +96,8 @@ static volatile uint8_t s_cmd_scan;
 static volatile uint8_t s_cmd_log;
 static volatile uint8_t s_cmd_hub;      /* HUB?  —— SPI3 通道 + hub 存活探测 */
 static volatile uint8_t s_cmd_hubdl;    /* HUBDL —— hub 固件下载（同步阻塞） */
+static volatile uint8_t s_cmd_hubt3;    /* HUBT3 —— hub T3 邮箱链路（下发查询+收包快照） */
+static volatile uint8_t s_cmd_wifi;     /* WIFI? —— MT5931 SDIO 物理层探测 */
 static char            s_time_arg[32];   /* "TIME=" 之后的参数字串 */
 
 /* ---- printf / 命令输出累加缓冲（非缓存，USB DMA 直接读）----
@@ -288,8 +293,11 @@ uint8_t w2_cdc_on_rx(const uint8_t *buf, uint32_t len)
     if (a == 'h' && b == 'u' && c == 'b') {
         if (d == '?') { s_cmd_hub   = 1u; return 1u; }
         if (d == 'd') { s_cmd_hubdl = 1u; return 1u; }
+        if (d == 't') { s_cmd_hubt3 = 1u; return 1u; }  /* HUBT3：第5字符任意 */
         return 0u;
     }
+    /* WIFI?：MT5931 SDIO 物理层探测（前4字母 wifi） */
+    if (a == 'w' && b == 'i' && c == 'f' && d == 'i') { s_cmd_wifi = 1u; return 1u; }
     /* LOG 是 3 字母：其后须为 \r / \n / 结尾，否则当普通数据回显 */
     if (a == 'l' && b == 'o' && c == 'g' && (len == 3u || buf[3] == '\r' || buf[3] == '\n')) { s_cmd_log = 1u; return 1u; }
 
@@ -430,6 +438,16 @@ static void send_stat(void)
     put_u32(line, &i, w2_stat_sleeping());
     put_str(line, &i, " lowbatt=");
     put_u32(line, &i, w2_stat_lowbatt());
+    /* 触摸诊断：bus=0/2（0xFF=没探到 IT7258）、probe=应答器件数、
+     * tprd/tpfl=polling 读成功/失败次数。真机据此判断触摸芯片是否在位。 */
+    put_str(line, &i, " tpbus=");
+    put_u32(line, &i, w2_touch_bus());
+    put_str(line, &i, " tpprobe=");
+    put_u32(line, &i, w2_touch_probe_count());
+    put_str(line, &i, " tprd=");
+    put_u32(line, &i, w2_touch_read_count());
+    put_str(line, &i, " tpfl=");
+    put_u32(line, &i, w2_touch_fail_count());
     put_str(line, &i, "\r\n");
     line[i] = '\0';
     w2_cdc_send(line);
@@ -627,6 +645,113 @@ static void do_hubdl(void)
     w2_cdc_send(line);
 }
 
+/* HUBT3：hub T3 邮箱链路诊断。
+ * ① 下发 0x1090 查询传感器列表（构造 0x31/seq/cmd/len/data/CRC 包 + 0x0B 帧）；
+ * ② 带 15ms 超时收一包事件（0xFF+0x31 同步 + CRC 校验）；
+ * ③ 打印 T3 统计快照 + 最近包前 16 字节原始 hex + CRC 自检（0x00 应得已知值）。
+ * 字段语义未确认，只呈现原始字节与计数，供真机抓包后离线对齐。 */
+static void send_hubt3(void)
+{
+    char     line[640];
+    uint32_t i = 0;
+    uint8_t  pkt[W2_HUB_T3_PKT_MAX];
+    uint32_t len = (uint32_t)sizeof(pkt);
+    int32_t  rc_send, rc_recv;
+    const w2_hub_t3_stat_t *st;
+
+    rc_send = w2_hub_t3_start();
+    rc_recv = w2_hub_event_recv(pkt, &len, 15u);
+    st = w2_hub_t3_stat();
+
+    put_str(line, &i, "HUBT3 send=");
+    put_i32(line, &i, rc_send);
+    put_str(line, &i, " recv=");
+    put_i32(line, &i, rc_recv);
+    put_str(line, &i, " len=");
+    put_u32(line, &i, (rc_recv == 0u) ? len : 0u);
+    put_str(line, &i, "\r\n");
+
+    put_str(line, &i, "T3 poll=");
+    put_u32(line, &i, st->poll_calls);
+    put_str(line, &i, " mbox=");
+    put_u32(line, &i, st->mbox_seen);
+    put_str(line, &i, " ok=");
+    put_u32(line, &i, st->pkt_ok);
+    put_str(line, &i, " crcX=");
+    put_u32(line, &i, st->pkt_crc_fail);
+    put_str(line, &i, " hdrX=");
+    put_u32(line, &i, st->pkt_bad_hdr);
+    put_str(line, &i, " cmdOK=");
+    put_u32(line, &i, st->cmd_sent);
+    put_str(line, &i, " cmdX=");
+    put_u32(line, &i, st->cmd_fail);
+    put_str(line, &i, "\r\n");
+
+    put_str(line, &i, "T3 lastcmd=0x");
+    put_u32_hex8(line, &i, st->last_cmd);
+    put_str(line, &i, " seq=");
+    put_u32(line, &i, st->last_seq);
+    put_str(line, &i, " evcmd=0x");
+    put_u32_hex8(line, &i, st->last_evt_cmd);
+    put_str(line, &i, " evlen=");
+    put_u32(line, &i, st->last_pkt_len);
+    put_str(line, &i, " crcok=");
+    put_u32(line, &i, st->last_crc_ok);
+    put_str(line, &i, "\r\n");
+
+    put_str(line, &i, "T3 pkt16 ");
+    put_hex16(line, &i, st->last_pkt);
+    put_str(line, &i, "\r\n");
+
+    /* CRC 自检：官方算法是「小端 word 聚合 + 非反射 nibble」变体
+     * （0x0801ED4C 用 ldr 小端读 word 再 crc^=word，与标准 MPEG-2 的
+     * 大端注入不同）。空串 = 0xFFFFFFFF；"123456789" = 0xAFF19057
+     * （离线按官方 8 项 nibble 表复算确认）。构造与校验同用此函数，
+     * 自洽即可；若两值不符说明表/初值实现被改动，先修 CRC 再看 hub 包。 */
+    {
+        static const uint8_t check[9] = {'1','2','3','4','5','6','7','8','9'};
+        put_str(line, &i, "CRC selftest empty=0x");
+        put_u32_hex8(line, &i, w2_hub_crc32((const uint8_t *)"", 0u));
+        put_str(line, &i, " 123456789=0x");
+        put_u32_hex8(line, &i, w2_hub_crc32(check, 9u));
+        put_str(line, &i, " (exp 0xAFF19057)\r\n");
+    }
+
+    line[i] = '\0';
+    w2_cdc_send(line);
+}
+
+/* WIFI?：MT5931 SDIO 物理层探测结果 */
+static void send_wifi_probe(void)
+{
+    char line[W2_CDC_TX_SZ];
+    uint32_t i = 0u;
+    const w2_wifi_probe_t *p = w2_wifi_probe_run();
+
+    put_str(line, &i, "WIFI init=");
+    put_i32(line, &i, p->init_status);
+    put_str(line, &i, " card=");
+    put_u32(line, &i, p->card_detected);
+    put_str(line, &i, " vendor=0x");
+    put_u32_hex(line, &i, p->vendor >> 8);
+    put_u32_hex(line, &i, p->vendor);
+    put_str(line, &i, " prod=0x");
+    put_u32_hex(line, &i, p->product >> 8);
+    put_u32_hex(line, &i, p->product);
+    put_str(line, &i, "\r\nCCCR ");
+    put_hex16(line, &i, p->cccr_raw);
+    put_str(line, &i, "\r\nMCR_WCIR=0x");
+    put_u32_hex8(line, &i, p->chipid);
+    put_str(line, &i, " mcr_ok=");
+    put_u32(line, &i, p->mcr_ok);
+    put_str(line, &i, " MT5931=");
+    put_u32(line, &i, p->chipid_ok);
+    put_str(line, &i, "\r\n");
+
+    line[i] = '\0';
+    w2_cdc_send(line);
+}
+
 void w2_usb_cmd_poll(void)
 {
     /* ---- 消费 CDC 数据命令标志 ---- */
@@ -641,6 +766,8 @@ void w2_usb_cmd_poll(void)
     if (s_cmd_scan)     { s_cmd_scan = 0u;     send_scan(); }
     if (s_cmd_hub)      { s_cmd_hub = 0u;      send_hub(); }
     if (s_cmd_hubdl)    { s_cmd_hubdl = 0u;    do_hubdl(); }
+    if (s_cmd_hubt3)    { s_cmd_hubt3 = 0u;    send_hubt3(); }
+    if (s_cmd_wifi)     { s_cmd_wifi = 0u;     send_wifi_probe(); }
     if (s_cmd_log)      { s_cmd_log = 0u;
                          /* 触发一次 printf，验证 _write -> CDC 路径 */
                          printf("[w2] LOG cmd ok, uptime=%lu ms\r\n",
