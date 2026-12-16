@@ -148,3 +148,7 @@ oem/cmh1000/     sensor hub 固件镜像（从本机官方固件提取）
 
 原厂固件、商标及相关权利归斐讯（PHICOMM）与联发科（MediaTek）各自所有；
 本工程与其无任何隶属或授权关系。英文许可范围声明见 [`NOTICE.md`](NOTICE.md)。
+
+`archive/backup-20261216` 分支存放逆向分析原始资料归档（原厂 flash dump、反汇编、
+提取的固件、第三方参考源码克隆、**不由 MIT 授权**）。其来源、权利归属与免责声明
+见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)。

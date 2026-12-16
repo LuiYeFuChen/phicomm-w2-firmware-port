@@ -1,8 +1,9 @@
 # NOTICE — Scope of the MIT License
 
 The MIT license in [LICENSE](LICENSE) applies only to the original source code
-and documentation authored in this repository. It does **not** apply to the
-following materials:
+and documentation authored on the `main` branch of this repository. It does
+**not** apply to the reverse-engineering archive on the
+`archive/backup-20261216` branch, nor to the following materials:
 
 - `oem/cmh1000/os.checked.dram.0x40000400` (43 KB) and
   `oem/cmh1000/os.checked.iram.0x40080000` (332 KB) — firmware images extracted
@@ -19,4 +20,9 @@ PHICOMM, MediaTek, and product names are trademarks of their respective
 owners. This project is not affiliated with, endorsed by, or authorized by
 PHICOMM or MediaTek.
 
-中文说明见 [README「第三方组件与许可」](README.md#第三方组件与许可)。
+For the full scope of third-party and archived firmware materials, including
+the `archive/backup-20261216` branch, see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+完整第三方与归档固件材料（含 `archive/backup-20261216` 分支）的授权声明见
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)；中文说明另见
+[README「第三方组件与许可」](README.md#第三方组件与许可)。
