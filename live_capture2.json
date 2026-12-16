@@ -1,0 +1,34 @@
+{
+  "addr": "AA:BB:CC:DD:EE:FF",
+  "uid": 43630099,
+  "captured_at": "2026-11-24 23:55:41",
+  "results": [
+    {
+      "type": "0x24",
+      "name": "SLEEP data 睡眠",
+      "ts": "2026-11-24 23:55:24",
+      "raw": "",
+      "payload": null,
+      "error": "no_response",
+      "plen": 0
+    },
+    {
+      "type": "0x25",
+      "name": "STATISTICS 统计",
+      "ts": "2026-11-24 23:55:34",
+      "raw": "",
+      "payload": null,
+      "error": "no_response",
+      "plen": 0
+    },
+    {
+      "type": "0x26",
+      "name": "TIME STEP 时间步数",
+      "ts": "2026-11-24 23:55:40",
+      "raw": "",
+      "payload": null,
+      "error": "no_response",
+      "plen": 0
+    }
+  ]
+}
